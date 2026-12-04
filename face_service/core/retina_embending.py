@@ -31,6 +31,7 @@ DEFAULT_DET_SIZE = int(os.getenv("FACE_ANALYSIS_DET_SIZE", "640"))
 DIRECT_RECOGNITION = os.getenv("FACE_DIRECT_RECOGNITION", "0") == "1"
 MODEL_NAME = os.getenv("FACE_ANALYSIS_MODEL", "buffalo_m")
 MODEL_ROOT = os.getenv("FACE_ANALYSIS_ROOT", "~/.insightface")
+TARGET_MIN_IOU = 0.30
 
 
 class ConfiguredFaceAnalysis(FaceAnalysis):
@@ -115,13 +116,51 @@ def get_face_embeddings(img_bgr: np.ndarray, *, largest_only: bool = False) -> l
         faces = [face]
     else:
         faces = app.get(img_bgr)
-    out: list[dict[str, object]] = []
-    for f in faces:
-        emb = f.normed_embedding.astype(np.float32)
-        bbox = f.bbox.astype(int).tolist()
-        kps = f.kps.astype(float).tolist()
-        out.append({"embedding": emb, "bbox": bbox, "kps": kps, "det_score": float(f.det_score)})
-    return out
+    return [_embedding_result(face) for face in faces]
+
+
+def _embedding_result(face: Face) -> dict[str, object]:
+    return {
+        "embedding": face.normed_embedding.astype(np.float32),
+        "bbox": face.bbox.astype(int).tolist(),
+        "kps": face.kps.astype(float).tolist(),
+        "det_score": float(face.det_score),
+    }
+
+
+def get_target_face_embedding(
+    img_bgr: np.ndarray, target_bbox: np.ndarray,
+) -> tuple[dict[str, object] | None, int]:
+    app = get_app()
+    bboxes, kpss = app.det_model.detect(img_bgr, max_num=0, metric="default")
+    face_count = len(bboxes)
+    if not face_count:
+        return None, 0
+
+    boxes = bboxes[:, :4]
+    target_start, target_end = target_bbox[:2], target_bbox[2:]
+    centers = (boxes[:, :2] + boxes[:, 2:]) * 0.5
+    centered = ((target_start <= centers) & (centers <= target_end)).all(axis=1)
+    intersection_size = np.minimum(boxes[:, 2:], target_end) - np.maximum(boxes[:, :2], target_start)
+    intersection = np.maximum(intersection_size, 0).prod(axis=1)
+    areas = np.maximum(boxes[:, 2:] - boxes[:, :2], 0).prod(axis=1)
+    union = areas + (target_end - target_start).prod() - intersection
+    candidates = np.flatnonzero(centered & (intersection >= TARGET_MIN_IOU * union))
+    if len(candidates) != 1 or kpss is None:
+        return None, face_count
+
+    idx = int(candidates[0])
+    if idx >= len(kpss):
+        return None, face_count
+    kps = np.asarray(kpss[idx])
+    if kps.shape != (5, 2) or kps.dtype.kind not in "iuf" or not np.isfinite(kps).all():
+        return None, face_count
+    if np.all(kps == kps[0]):
+        return None, face_count
+
+    face = Face(bbox=boxes[idx], kps=kps, det_score=bboxes[idx, 4])
+    app.models["recognition"].get(img_bgr, face)
+    return _embedding_result(face), face_count
 
 
 def embed_crop_direct(img_bgr: np.ndarray) -> list[dict[str, object]]:

@@ -11,7 +11,7 @@ from .runtime import inference_slot
 import cv2
 import numpy as np
 
-from .retina_embending import embed_crop_direct, get_face_embeddings
+from .retina_embending import embed_crop_direct, get_face_embeddings, get_target_face_embedding
 
 log = logging.getLogger(__name__)
 DEFAULT_RECOGNITION_THRESHOLD = float(os.getenv("FACE_RECOGNITION_THRESHOLD", "0.55"))
@@ -95,11 +95,18 @@ def recognize_bgr(
     if not faces:
         return []
 
-    if prebuilt_index is not None:
-        emb_matrix, group_starts, unique_pids = prebuilt_index
-    else:
-        emb_matrix, group_starts, unique_pids = build_persons_index(persons) if persons else (None, None, None)
+    index = prebuilt_index if prebuilt_index is not None else build_persons_index(persons)
+    return _match_faces(faces, index, threshold, already_normalized=DIRECT_RECOGNITION)
 
+
+def _match_faces(
+    faces: list[dict[str, Any]],
+    persons_index: tuple[np.ndarray, np.ndarray, list[str]] | tuple[None, None, None],
+    threshold: float,
+    *,
+    already_normalized: bool = False,
+) -> list[dict[str, Any]]:
+    emb_matrix, group_starts, unique_pids = persons_index
     results: list[dict[str, Any]] = []
     for face in faces:
         emb = face["embedding"]
@@ -109,7 +116,7 @@ def recognize_bgr(
         else:
             best_id, best_score = _match_face(
                 emb, emb_matrix, group_starts, unique_pids,
-                already_normalized=DIRECT_RECOGNITION,
+                already_normalized=already_normalized,
             )
 
         match = best_score >= threshold
@@ -148,6 +155,63 @@ def recognize_bytes(
         return _recognize_bytes(img_bytes, persons, threshold, prebuilt_index)
 
 
+def _initial_scale(min_side: int) -> float:
+    if min_side < 160:
+        return 8.0
+    if min_side < 300:
+        return 4.0
+    if min_side < 600:
+        return 2.0
+    return 1.0
+
+
+def recognize_target_crop(
+    img_bytes: bytes,
+    face_bbox: object,
+    threshold: float,
+    persons_index: tuple[np.ndarray, np.ndarray, list[str]] | tuple[None, None, None],
+) -> tuple[list[dict[str, Any]], int, str | None]:
+    """Return face scores, detector count and an optional rejection reason."""
+    with inference_slot():
+        if not isinstance(face_bbox, list) or len(face_bbox) != 4 or any(
+            type(coordinate) is not int for coordinate in face_bbox
+        ):
+            return [], 0, "invalid_face_bbox"
+
+        if not img_bytes:
+            return [], 0, "no_face"
+        img = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return [], 0, "no_face"
+
+        h, w = img.shape[:2]
+        x, y, width, height = face_bbox
+        x2, y2 = x + width, y + height
+        if x < 0 or y < 0 or width <= 0 or height <= 0 or x2 > w or y2 > h:
+            return [], 0, "invalid_face_bbox"
+        if persons_index[0] is None:
+            return [], 0, "no_dataset"
+
+        original_bbox = np.array([x, y, x2, y2], dtype=float)
+        min_side = min(w, h)
+        scale = _initial_scale(min_side)
+        resize_factors = (scale, 2.0) if min_side < 600 and scale < 4.0 else (scale,)
+        for factor in resize_factors:
+            if factor != 1.0:
+                img = cv2.resize(img, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC)
+            detection_h, detection_w = img.shape[:2]
+            sx, sy = detection_w / w, detection_h / h
+            face, face_count = get_target_face_embedding(img, original_bbox * [sx, sy, sx, sy])
+            if not face_count:
+                continue
+            if face is None:
+                return [], face_count, "target_unresolved"
+            faces = _match_faces([face], persons_index, threshold)
+            return faces, face_count, None if faces[0]["matched"] else "no_match"
+
+        return [], 0, "target_unresolved"
+
+
 def _recognize_bytes(
     img_bytes: bytes,
     persons: dict[str, list[np.ndarray]],
@@ -164,18 +228,10 @@ def _recognize_bytes(
 
     # 1) базовый upscale для маленьких кадров (поднимает шанс детекта).
     # При DIRECT_RECOGNITION детектора нет — апскейл бессмыслен (всё равно ресайзим к 112x112).
-    scale = 1.0
     min_side = min(w, h)
-    if not DIRECT_RECOGNITION:
-        if min_side < 160:
-            scale = 8.0
-        elif min_side < 300:
-            scale = 4.0
-        elif min_side < 600:
-            scale = 2.0
-
-        if scale != 1.0:
-            img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    scale = 1.0 if DIRECT_RECOGNITION else _initial_scale(min_side)
+    if scale != 1.0:
+        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
 
     res = recognize_bgr(img, persons, threshold=threshold, prebuilt_index=prebuilt_index)
 

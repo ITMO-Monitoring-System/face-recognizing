@@ -29,6 +29,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from face_service.core import recognize
 from face_service.core.recognize import (
     DEFAULT_RECOGNITION_THRESHOLD,
     best_embedding_bytes,
@@ -386,40 +387,49 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
         person_id = None
         threshold_used = None
         faces = []
+        face_count = 0
         best_score = None
         detection_score = None
         captured_at = None
         try:
-            if content_type == "image/jpeg":
-                hdr = headers or {}
-                captured_at = hdr.get("ts")
-                try:
-                    thr = float(hdr.get("threshold", rt.threshold))
-                except (TypeError, ValueError):
-                    thr = rt.threshold
-                threshold_used = thr
-                if persons_index[0] is None:
-                    outcome = "no_dataset"
-                    return {"lecture_id": rt.lecture_id, "person_id": None, "request_id": request_id}
+            is_binary = content_type == "image/jpeg"
+            metadata = (headers or {}) if is_binary else json.loads(body.decode("utf-8"))
+            captured_at = metadata.get("ts")
+            try:
+                thr = float(metadata.get("threshold", rt.threshold))
+            except (TypeError, ValueError):
+                if not is_binary:
+                    raise
+                thr = rt.threshold
+            threshold_used = thr
+
+            image_b64 = None if is_binary else metadata.get("image_b64")
+            if not is_binary and not image_b64:
+                outcome = "invalid_payload"
+                log.warning("[lecture=%s ctx=%s] no image_b64 keys=%s",
+                            rt.lecture_id, ctx, list(metadata.keys()))
+                return {"lecture_id": rt.lecture_id, "person_id": None, "request_id": request_id}
+
+            if metadata.get("type") == "face_head_crop" and not recognize.DIRECT_RECOGNITION:
+                face_bbox = metadata.get("face_bbox")
+                if is_binary:
+                    try:
+                        face_bbox = json.loads(face_bbox)
+                    except (TypeError, ValueError):
+                        face_bbox = None
+                jpeg = body if is_binary else base64.b64decode(_strip_data_url(image_b64))
+                faces, face_count, reason = recognize.recognize_target_crop(jpeg, face_bbox, thr, persons_index)
+                if reason is not None:
+                    outcome = reason
+            elif persons_index[0] is None:
+                outcome = "no_dataset"
+                return {"lecture_id": rt.lecture_id, "person_id": None, "request_id": request_id}
+            elif is_binary:
                 faces = recognize_bytes(body, persons_cache, threshold=thr, prebuilt_index=persons_index)
+                face_count = len(faces)
             else:
-                msg = json.loads(body.decode("utf-8"))
-                captured_at = msg.get("ts")
-                image_b64 = msg.get("image_b64")
-                thr = float(msg.get("threshold", rt.threshold))
-                threshold_used = thr
-
-                if not image_b64:
-                    outcome = "invalid_payload"
-                    log.warning("[lecture=%s ctx=%s] no image_b64 keys=%s",
-                                rt.lecture_id, ctx, list(msg.keys()))
-                    return {"lecture_id": rt.lecture_id, "person_id": None, "request_id": request_id}
-
-                if persons_index[0] is None:
-                    outcome = "no_dataset"
-                    return {"lecture_id": rt.lecture_id, "person_id": None, "request_id": request_id}
-
                 faces = recognize_b64(image_b64, persons_cache, threshold=thr, prebuilt_index=persons_index)
+                face_count = len(faces)
 
             if faces:
                 best_match = _pick_best_match(faces)
@@ -459,7 +469,7 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
         finally:
             fields = {"request_id": request_id, "outcome": outcome,
                       "duration_ms": round((time.monotonic() - started) * 1000, 2),
-                      "face_count": len(faces) if faces else 0}
+                      "face_count": face_count}
             if threshold_used is not None:
                 fields["threshold"] = threshold_used
             if best_score is not None:
