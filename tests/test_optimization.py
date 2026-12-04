@@ -432,7 +432,7 @@ def test_target_crop_rescales_original_bbox_on_detector_retry(monkeypatch, crop_
         assert image.shape[:2] == (resized_h, resized_w)
         np.testing.assert_allclose(target_bbox, bbox * [sx, sy, sx, sy])
     assert embed.call_count == int(found_on_retry)
-    assert result["outcome"] == ("match" if found_on_retry else "target_unresolved")
+    assert result["outcome"] == ("match" if found_on_retry else "no_face")
     assert result["face_count"] == int(found_on_retry)
     published = [event[2]["person_id"] for event in events if event[0] == "publish"]
     assert published == (["target"] if found_on_retry else [])

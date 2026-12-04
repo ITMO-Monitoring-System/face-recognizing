@@ -209,7 +209,7 @@ def recognize_target_crop(
             faces = _match_faces([face], persons_index, threshold)
             return faces, face_count, None if faces[0]["matched"] else "no_match"
 
-        return [], 0, "target_unresolved"
+        return [], 0, "no_face"
 
 
 def _recognize_bytes(
