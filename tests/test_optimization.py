@@ -1,6 +1,8 @@
 import base64
 import concurrent.futures
 import json
+import queue
+import time
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,6 +15,30 @@ from fastapi.testclient import TestClient
 import api
 from face_service.core import recognize, retina_embending as models, runtime
 from logic import dataset_store
+
+
+class BrokerTransportStub:
+    """Pika adapter hooks for testing TCP aborts independently of AMQP close."""
+
+    @property
+    def _impl(self):
+        return self
+
+    def _adapter_call_later(self, delay, callback):
+        self.interrupt_check = callback
+
+    def poll_interrupt(self):
+        callback = getattr(self, "interrupt_check", None)
+        if callback is not None:
+            callback()
+
+    def _terminate_stream(self, error):
+        assert isinstance(error, api.pika.exceptions.StreamLostError)
+        assert threading.get_ident() == self.owner
+        self.is_closed = True
+
+    def _flush_output(self, finished):
+        assert finished()
 
 
 class MemoryRedis:
@@ -219,27 +245,62 @@ def _consume_message(monkeypatch, body, content_type, headers, persons):
 
     monkeypatch.setattr(api, "event", record_result)
 
+    acked = threading.Event()
     class Channel:
+        is_closed = False
+        def __init__(self, connection):
+            self.connection = connection
+        def check_owner(self):
+            assert threading.get_ident() == self.connection.owner
         def queue_declare(self, **kwargs):
+            self.check_owner()
             events.append(("declare", kwargs["queue"], kwargs.get("passive", False)))
+        def confirm_delivery(self):
+            self.check_owner()
+            events.append(("confirm_mode",))
         def basic_qos(self, **kwargs):
-            pass
+            self.check_owner()
+            assert kwargs["prefetch_count"] == api.INFERENCE_WORKERS
         def basic_consume(self, **kwargs):
             self.callback = kwargs["on_message_callback"]
         def start_consuming(self):
+            self.check_owner()
             props = SimpleNamespace(content_type=content_type, headers=headers)
             self.callback(self, SimpleNamespace(delivery_tag=7), props, body)
+            deadline = time.monotonic() + 5
+            while not acked.is_set():
+                assert time.monotonic() < deadline, "input ACK did not arrive"
+                self.connection.process_data_events(time_limit=.01)
+            rt.stop_event.set()
         def basic_publish(self, **kwargs):
+            self.check_owner()
+            assert kwargs["mandatory"]
+            assert kwargs["properties"].delivery_mode == 2
+            assert kwargs["properties"].message_id == json.loads(kwargs["body"])["request_id"]
             events.append(("publish", kwargs["routing_key"], json.loads(kwargs["body"])))
+            events.append(("confirm",))
         def basic_ack(self, **kwargs):
+            self.check_owner()
             events.append(("ack", kwargs["delivery_tag"]))
-    class Connection:
+            acked.set()
+    class Connection(BrokerTransportStub):
         is_closed = False
+        def __init__(self):
+            self.owner = threading.get_ident()
+            self.callbacks = queue.Queue()
         def channel(self):
-            return Channel()
+            return Channel(self)
         def add_callback_threadsafe(self, callback):
-            callback()
+            self.callbacks.put(callback)
+        def process_data_events(self, time_limit=0):
+            assert threading.get_ident() == self.owner
+            self.poll_interrupt()
+            try:
+                self.callbacks.get(timeout=time_limit)()
+            except queue.Empty:
+                pass
         def close(self):
+            assert threading.get_ident() == self.owner
             self.is_closed = True
     monkeypatch.setattr(api, "_make_blocking_conn", lambda *a: Connection())
     api.run_lecture_consumer(rt)
@@ -272,13 +333,18 @@ def test_amqp_input_output_and_ack_contract(monkeypatch, binary, matched, messag
         metadata if binary else {}, {"123": [np.array([1., 0.])]},
     )
     run_id = "bf2bbb99-22b0-49e4-9bda-16b1d4252dc1"
-    expected = [("declare", "faces.in", True), ("declare", "faces.out", False),
+    input_declare = ("declare", "faces.in", True)
+    assert events[0] == input_declare
+    # The input queue is also probed if the consumer had to wait for output.
+    events = [entry for entry in events if entry != input_declare]
+    expected = [("declare", "faces.out", False), ("confirm_mode",),
                 ("notify_start", 12, "faces.out", run_id)]
     if matched:
         expected.append(("publish", "faces.out", {
             "lecture_id": 12, "person_id": "123", "request_id": "crop-7",
             "run_id": run_id, "observed_at": "2026-11-13T10:57:47.520000+00:00",
         }))
+        expected.append(("confirm",))
     expected.append(("ack", 7))
     assert events == expected
     assert result["outcome"] == ("match" if matched else "no_face")
@@ -437,3 +503,447 @@ def test_target_crop_rescales_original_bbox_on_detector_retry(monkeypatch, crop_
     published = [event[2]["person_id"] for event in events if event[0] == "publish"]
     assert published == (["target"] if found_on_retry else [])
     assert events[-1] == ("ack", 7)
+
+
+def _reliable_delivery(monkeypatch, failures=(), stop=False, disconnect=False, reconnect=False,
+                       startup_in_failures=0, startup_out_failures=0, recycle=False, delete_queue=False,
+                       delete_queue_during_wait=False):
+    events, heartbeats, bodies = [], [], []
+    failed, input_lost = threading.Event(), threading.Event()
+    rt = api.LectureRuntime(12, "in", "faces.in", "out", "faces.out", .45, "run-1")
+    monkeypatch.setattr(api, "load_dataset", lambda *a: {"123": [np.array([1., 0.])]})
+    monkeypatch.setattr(api, "recognize_bytes", lambda *a, **k: [
+        {"person_id": "123", "matched": True, "score": .9}])
+    monkeypatch.setattr(api, "notify_backend_start", lambda *a: None)
+    monkeypatch.setattr(api, "notify_backend_stop", lambda *a: events.append(("backend_stopped", {})))
+    monkeypatch.setattr(api, "event", lambda name, *a, **k: events.append((name, {**k, "at": time.monotonic()})))
+    remaining = list(failures)
+    acked = threading.Event()
+    input_generation = [0]
+    queue_deleted = threading.Event()
+
+    class Connection(BrokerTransportStub):
+        def __init__(self, output):
+            self.output = output
+            if not output:
+                input_generation[0] += 1
+            self.generation = input_generation[0]
+            self.owner = threading.get_ident()
+            self.is_closed = False
+            self.callbacks = queue.Queue()
+        def channel(self):
+            return Channel(self)
+        def add_callback_threadsafe(self, callback):
+            self.callbacks.put(callback)
+        def process_data_events(self, time_limit=0):
+            assert threading.get_ident() == self.owner
+            self.poll_interrupt()
+            if delete_queue_during_wait and not self.output and self.generation == 2:
+                # Delete only after the replacement channel passed its first passive declare.
+                queue_deleted.set()
+            try:
+                self.callbacks.get(timeout=time_limit)()
+            except queue.Empty:
+                pass
+        def close(self):
+            assert threading.get_ident() == self.owner
+            self.is_closed = True
+
+    class Channel:
+        is_closed = False
+        def __init__(self, connection):
+            self.connection = connection
+        def check(self):
+            assert threading.get_ident() == self.connection.owner
+        def queue_declare(self, **kwargs):
+            self.check()
+            if (delete_queue and not self.connection.output and self.connection.generation > 1
+                    and (not delete_queue_during_wait or queue_deleted.is_set())):
+                assert kwargs.get("passive")
+                raise api.pika.exceptions.ChannelClosedByBroker(404, "queue deleted")
+        def confirm_delivery(self):
+            self.check()
+            events.append(("confirm_mode", {}))
+        def basic_qos(self, **kwargs):
+            assert kwargs["prefetch_count"] == api.INFERENCE_WORKERS
+        def basic_consume(self, **kwargs):
+            self.callback = kwargs["on_message_callback"]
+        def start_consuming(self):
+            self.check()
+            if delete_queue and not remaining:
+                return  # RabbitMQ canceled the consumer after queue deletion.
+            self.callback(self, SimpleNamespace(delivery_tag=1),
+                          SimpleNamespace(content_type="image/jpeg", headers={"request_id": "stable-id", "ts": 1794567467.52}), b"jpeg")
+            deadline = time.monotonic() + 10
+            while not acked.is_set() and not self.connection.is_closed:
+                assert time.monotonic() < deadline
+                heartbeats.append(time.monotonic())
+                if delete_queue and failed.is_set():
+                    return
+                if reconnect and self.connection.generation == 1 and failed.is_set():
+                    raise api.pika.exceptions.StreamLostError("input lost")
+                if (stop or disconnect) and failed.is_set():
+                    if disconnect:
+                        self.connection.is_closed = True
+                        input_lost.set()
+                    rt.stop_event.set()
+                    return
+                self.connection.process_data_events(time_limit=.01)
+            if acked.is_set():
+                rt.stop_event.set()
+        def basic_publish(self, **kwargs):
+            self.check()
+            assert kwargs["mandatory"]
+            assert kwargs["properties"].delivery_mode == 2
+            assert kwargs["properties"].message_id == "stable-id"
+            bodies.append(kwargs["body"])
+            events.append(("publish", {}))
+            if remaining:
+                failure = remaining.pop(0)
+                failed.set()
+                if isinstance(failure, Exception):
+                    raise failure
+                return failure
+            if disconnect:
+                failed.set()
+                assert input_lost.wait(2)
+            events.append(("confirmed", {}))
+        def basic_ack(self, **kwargs):
+            self.check()
+            events.append(("ack", {}))
+            acked.set()
+    startup_failures = {False: startup_in_failures, True: startup_out_failures}
+    def connect(url, output=False):
+        if startup_failures[output]:
+            startup_failures[output] -= 1
+            raise api.pika.exceptions.AMQPConnectionError("startup outage")
+        return Connection(output)
+    monkeypatch.setattr(api, "_make_blocking_conn", connect)
+    if recycle:
+        submit = api.ResultPublisher.submit
+        rejected = False
+
+        def reject_once(publisher, payload):
+            nonlocal rejected
+            if not rejected:
+                rejected = True
+                raise RuntimeError("pending_results_limit")
+            return submit(publisher, payload)
+
+        monkeypatch.setattr(api.ResultPublisher, "submit", reject_once)
+    api.run_lecture_consumer(rt)
+    return events, heartbeats, bodies
+
+
+@pytest.mark.parametrize("failure", [
+    api.pika.exceptions.UnroutableError([]), api.pika.exceptions.NackError([]),
+    api.pika.exceptions.StreamLostError("connection lost"), False,
+])
+def test_failed_result_retries_same_bytes_before_input_ack(monkeypatch, failure):
+    events, heartbeats, bodies = _reliable_delivery(monkeypatch, [failure])
+    names = [name for name, _ in events]
+    assert names.index("recognition_publish_failed") < names.index("confirmed") < names.index("ack")
+    assert names.count("confirm_mode") == 2  # A replacement channel enables confirms again.
+    assert names.count("ack") == 1
+    assert len(bodies) == 2 and bodies[0] == bodies[1]
+    assert len(heartbeats) >= 10  # Input owner kept pumping events during the 250ms retry.
+    published = next(fields for name, fields in events if name == "recognition_published")
+    assert published["attempt"] == 2 and published["publish_confirm_ms"] >= 0
+
+
+@pytest.mark.parametrize("stop,disconnect", [(True, False), (False, True)])
+def test_unfinished_result_on_stop_or_input_disconnect_is_not_acked(monkeypatch, stop, disconnect):
+    events, _, _ = _reliable_delivery(monkeypatch,
+        [api.pika.exceptions.StreamLostError("outage")] if stop else [], stop, disconnect)
+    assert not any(name == "ack" for name, _ in events)
+
+
+def test_result_backlog_is_bounded_by_prefetch_and_stop_resolves_waiters(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    class Channel:
+        is_closed = False
+        def queue_declare(self, **kwargs): pass
+        def confirm_delivery(self): pass
+        def basic_publish(self, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            raise api.pika.exceptions.StreamLostError("outage")
+    class Connection(BrokerTransportStub):
+        is_closed = False
+        def __init__(self): self.owner = threading.get_ident()
+        def channel(self): return Channel()
+        def close(self): self.is_closed = True
+    monkeypatch.setattr(api, "_make_blocking_conn", lambda *a: Connection())
+    publisher = api.ResultPublisher(api.LectureRuntime(12, "in", "i", "out", "o", .5, "r1"), 4)
+    try:
+        publisher.ready.result(timeout=2)
+        pending = [publisher.submit({"request_id": str(i), "person_id": "123"}) for i in range(4)]
+        assert entered.wait(2)
+        with pytest.raises(RuntimeError, match="pending_results_limit"):
+            publisher.submit({"request_id": "overflow"})
+        publisher.stopped.set()
+        release.set()
+        publisher.close()
+        assert all(f.result(timeout=1) is False for f in pending)
+    finally:
+        release.set()
+        publisher.close()
+
+
+def test_slot_wait_and_inference_time_are_measured_separately(monkeypatch):
+    runtime.reset_inference_metrics()
+    with runtime.inference_slot():
+        time.sleep(.005)
+    metrics = runtime.inference_metrics()
+    assert metrics["slot_wait_ms"] >= 0
+    assert metrics["inference_ms"] >= 4
+
+
+def test_input_reconnect_redelivers_the_same_request_in_the_active_run(monkeypatch):
+    events, heartbeats, bodies = _reliable_delivery(
+        monkeypatch, [api.pika.exceptions.StreamLostError("output lost")], reconnect=True)
+    names = [name for name, _ in events]
+    assert names.count("recognition_input_reconnecting") == 1
+    assert names.count("ack") == 1  # ACK only belongs to the replacement input channel.
+    assert len(bodies) == 3 and bodies[0] == bodies[1] == bodies[2]
+    assert json.loads(bodies[-1])["run_id"] == "run-1"
+
+
+def test_result_retry_backoff_is_250_500_1000_then_2000ms(monkeypatch):
+    events, _, bodies = _reliable_delivery(monkeypatch, [False] * 4)
+    failures = [fields["at"] for name, fields in events if name == "recognition_publish_failed"]
+    published = next(fields["at"] for name, fields in events if name == "recognition_published")
+    for elapsed, minimum in zip(np.diff(failures + [published]), (.25, .5, 1., 2.)):
+        assert elapsed >= minimum - .005
+    assert len(bodies) == 5 and len(set(bodies)) == 1
+
+
+def test_stop_while_input_is_reconnecting_sets_the_stop_signal(client):
+    rt = api.LectureRuntime(12, "in", "i", "out", "o", .5, "r1")
+    rt.running = True
+    api._lectures[12] = rt
+    result = client.post("/api/lecture/stop", json={"lecture_id": 12})
+    assert result.json()["status"] == "stopping"
+    assert rt.stop_event.is_set()
+
+
+def test_new_run_stops_retries_from_the_superseded_runtime(client, monkeypatch):
+    old = api.LectureRuntime(12, "in", "old.in", "out", "old.out", .5,
+                             "bf2bbb99-22b0-49e4-9bda-16b1d4252dc1")
+    old.running = True
+    api._lectures[12] = old
+    monkeypatch.setattr(api, "resolve_out_amqp_url_from_env", lambda: "amqp://out")
+    monkeypatch.setattr(api, "resolve_out_queue_for_lecture", lambda _: "new.out")
+    monkeypatch.setattr(api, "_test_rabbit_connect", lambda *a: None)
+    monkeypatch.setattr(api, "backend_cfg", lambda: ("http://backend", "/start", "/stop"))
+    monkeypatch.setattr(api.requests, "get", lambda *a, **k: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"users_data": []}))
+    class Thread:
+        def __init__(self, **kwargs): pass
+        def start(self): pass
+    monkeypatch.setattr(api, "threading", SimpleNamespace(Thread=Thread, Event=threading.Event))
+    result = client.post("/api/lecture/start", json={"lecture_id": 12, "in_amqp_url": "amqp://in",
+        "in_queue": "new.in", "run_id": "bf2bbb99-22b0-49e4-9bda-16b1d4252dc2"})
+    assert result.status_code == 200 and result.json()["status"] == "started"
+    assert old.stop_event.is_set()
+    assert api._lectures[12].run_id.endswith("2dc2")
+
+
+@pytest.mark.parametrize("input_failures,output_failures", [(1, 0), (0, 1), (1, 1)])
+def test_transient_broker_failure_at_start_keeps_the_same_run_alive(monkeypatch, input_failures, output_failures):
+    events, _, bodies = _reliable_delivery(monkeypatch,
+        startup_in_failures=input_failures, startup_out_failures=output_failures)
+    assert sum(name == "ack" for name, _ in events) == 1
+    assert len(bodies) == 1 and json.loads(bodies[0])["run_id"] == "run-1"
+
+
+@pytest.mark.parametrize("stage", ["connect", "qos", "register", "start"])
+def test_stop_during_input_reconnect_cannot_enter_consuming_after_stop(monkeypatch, stage):
+    rt = api.LectureRuntime(12, "in", "i", "out", "o", .5, "r1")
+    monkeypatch.setattr(api, "_lectures", {12: rt})
+    monkeypatch.setattr(api, "load_dataset", lambda *a: {})
+    monkeypatch.setattr(api, "notify_backend_start", lambda *a: None)
+    monkeypatch.setattr(api, "notify_backend_stop", lambda *a: None)
+    connections, consuming, closed_at_stop_callback = [], [], []
+    generation = [0]
+    class Connection(BrokerTransportStub):
+        def __init__(self, output):
+            self.output = output
+            self.owner = threading.get_ident()
+            self.is_closed = False
+            self.callbacks = queue.Queue()
+            if not output:
+                generation[0] += 1
+            self.generation = generation[0]
+            connections.append(self)
+        def channel(self): return Channel(self)
+        def add_callback_threadsafe(self, callback): self.callbacks.put(callback)
+        def process_data_events(self, time_limit=0):
+            assert threading.get_ident() == self.owner
+            self.poll_interrupt()
+            try: self.callbacks.get(timeout=time_limit)()
+            except queue.Empty: pass
+        def close(self):
+            raise AssertionError("AMQP close would wait for the broker")
+    class Channel:
+        is_closed = False
+        def __init__(self, connection): self.conn = connection
+        def queue_declare(self, **kwargs): pass
+        def basic_qos(self, **kwargs):
+            if not self.conn.output and self.conn.generation == 2 and stage == "qos":
+                assert api.lecture_stop(api.LectureStopIn(lecture_id=12))["status"] == "stopping"
+                # Simulate the low-level I/O loop waiting for Basic.QosOk.
+                self.conn.poll_interrupt()
+                assert self.conn.is_closed
+                raise api.pika.exceptions.StreamLostError("interrupted during QoS setup")
+        def confirm_delivery(self): pass
+        def basic_consume(self, **kwargs):
+            if self.conn.generation == 2 and stage == "register":
+                assert api.lecture_stop(api.LectureStopIn(lecture_id=12))["status"] == "stopping"
+                # Interrupt before registration/start_consuming.
+                self.conn.process_data_events()
+        def stop_consuming(self): pass  # Pika has no active consumer yet at this point.
+        def start_consuming(self):
+            consuming.append(self.conn.generation)
+            if self.conn.generation == 1:
+                raise api.pika.exceptions.StreamLostError("reconnect")
+            if stage == "start":
+                # Simulate the remaining race immediately after the final stop check.
+                api.lecture_stop(api.LectureStopIn(lecture_id=12))
+                self.conn.process_data_events()
+                closed_at_stop_callback.append(self.conn.is_closed)
+                return
+            # Bound a regression failure instead of hanging the test forever.
+            raise AssertionError("start_consuming was entered after stop")
+    def connect(url, output=False):
+        conn = Connection(output)
+        if not output and conn.generation == 2 and stage == "connect":
+            api.lecture_stop(api.LectureStopIn(lecture_id=12))
+        return conn
+    monkeypatch.setattr(api, "_make_blocking_conn", connect)
+    api.run_lecture_consumer(rt)
+    assert consuming == ([1, 2] if stage == "start" else [1])
+    if stage == "start":
+        assert closed_at_stop_callback == [True]
+    assert all(conn.is_closed for conn in connections)
+    assert not rt.running
+
+
+def test_broker_connect_attempts_have_a_bounded_network_timeout(monkeypatch):
+    parameters = []
+    monkeypatch.setattr(api.pika, "BlockingConnection", lambda value: parameters.append(value))
+    for output in (False, True):
+        api._make_blocking_conn("amqp://guest:guest@localhost/", output)
+    for value in parameters:
+        assert value.connection_attempts == 1
+        assert value.retry_delay == 0
+        assert value.socket_timeout == 2
+        assert value.stack_timeout == 5
+
+
+
+@pytest.mark.parametrize("delete_queue", [False, True])
+def test_stop_while_output_startup_is_unavailable_cancels_readiness(monkeypatch, delete_queue):
+    rt = api.LectureRuntime(12, "in", "i", "out", "o", .5, "r1")
+    monkeypatch.setattr(api, "_lectures", {12: rt})
+    monkeypatch.setattr(api, "load_dataset", lambda *a: {})
+    notifications, publishers = [], []
+    unavailable = threading.Event()
+    queue_deleted = threading.Event()
+    declarations = []
+    monkeypatch.setattr(api, "notify_backend_start", lambda *a: notifications.append("start"))
+    monkeypatch.setattr(api, "notify_backend_stop", lambda *a: notifications.append("stop"))
+    publisher_type = api.ResultPublisher
+    def publisher(*args):
+        value = publisher_type(*args)
+        publishers.append(value)
+        return value
+    monkeypatch.setattr(api, "ResultPublisher", publisher)
+    class Channel:
+        is_closed = False
+        def queue_declare(self, **kwargs):
+            declarations.append(kwargs)
+            if queue_deleted.is_set():
+                assert kwargs.get("passive") is True
+                raise api.pika.exceptions.ChannelClosedByBroker(404, "queue deleted")
+        def basic_qos(self, **kwargs): pass
+    class Connection(BrokerTransportStub):
+        def __init__(self):
+            self.is_closed = False
+            self.owner = threading.get_ident()
+            self.callbacks = queue.Queue()
+        def channel(self): return Channel()
+        def add_callback_threadsafe(self, callback): self.callbacks.put(callback)
+        def process_data_events(self, time_limit=0):
+            assert threading.get_ident() == self.owner
+            self.poll_interrupt()
+            try: self.callbacks.get(timeout=time_limit)()
+            except queue.Empty: pass
+        def close(self):
+            assert threading.get_ident() == self.owner
+            self.is_closed = True
+    def connect(url, output=False):
+        if output:
+            unavailable.set()
+            raise api.pika.exceptions.AMQPConnectionError("offline")
+        return Connection()
+    monkeypatch.setattr(api, "_make_blocking_conn", connect)
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        running = pool.submit(api.run_lecture_consumer, rt)
+        try:
+            assert unavailable.wait(3)
+            if delete_queue:
+                queue_deleted.set()  # No consumer is registered to receive Basic.Cancel.
+            else:
+                assert api.lecture_stop(api.LectureStopIn(lecture_id=12))["status"] == "stopping"
+            running.result(timeout=2)
+        finally:
+            rt.stop_event.set()
+    if delete_queue:
+        assert len(declarations) >= 2
+        assert all(item.get("passive") is True for item in declarations)
+    assert not rt.running and notifications == []
+    assert len(publishers) == 1
+    assert publishers[0].ready.result(timeout=1) is False
+    assert not publishers[0].thread.is_alive()
+
+
+def test_local_input_recycle_redelivers_without_stopping_the_lecture(monkeypatch):
+    events, _, bodies = _reliable_delivery(monkeypatch, recycle=True)
+    names = [name for name, _ in events]
+    assert names.count("recognition_output_rejected") == 1
+    assert names.count("recognition_input_reconnecting") == 1
+    assert names.count("ack") == 1
+    assert names.index("ack") < names.index("backend_stopped")
+    assert len(bodies) == 1 and json.loads(bodies[0])["run_id"] == "run-1"
+
+
+def test_cancelled_consumer_ends_run_when_broker_confirms_queue_deletion(monkeypatch):
+    events, _, bodies = _reliable_delivery(monkeypatch, delete_queue=True)
+    names = [name for name, _ in events]
+    assert names.count("recognition_input_reconnecting") == 1
+    assert names.count("recognition_input_queue_missing") == 1
+    assert names.count("backend_stopped") == 1
+    assert names.index("recognition_input_queue_missing") < names.index("backend_stopped")
+    assert not bodies
+
+
+def test_deleted_queue_stops_while_a_previous_result_is_waiting_for_output(monkeypatch):
+    events, _, bodies = _reliable_delivery(monkeypatch, failures=[False, False], delete_queue=True)
+    names = [name for name, _ in events]
+    assert bodies
+    assert "recognition_input_queue_missing" in names
+    assert "recognition_unacked_on_stop" in names
+    assert "confirmed" not in names and "ack" not in names
+    assert names.count("backend_stopped") == 1
+
+
+def test_queue_deleted_after_reconnect_is_seen_while_old_output_is_pending(monkeypatch):
+    events, _, bodies = _reliable_delivery(monkeypatch, failures=[False] * 4,
+        delete_queue=True, delete_queue_during_wait=True)
+    names = [name for name, _ in events]
+    assert bodies
+    assert names.count("recognition_input_reconnecting") == 1
+    assert names.count("recognition_input_queue_missing") == 1
+    assert names.count("backend_stopped") == 1
+    assert "confirmed" not in names and "ack" not in names

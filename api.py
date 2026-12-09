@@ -4,6 +4,7 @@ import concurrent.futures
 import json
 import logging
 import os
+import queue
 import re
 import threading
 import time
@@ -13,7 +14,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 
-from face_service.core.runtime import INFERENCE_WORKERS
+from face_service.core.runtime import INFERENCE_WORKERS, inference_metrics, reset_inference_metrics
 from face_service.core.message_context import observation_time, request_id_from_message
 
 try:
@@ -151,6 +152,39 @@ async def embedding_from_bytes(request: Request):
     }
 
 
+def _abort_broker_transport(connection: pika.BlockingConnection) -> None:
+    # Pika 1.3.2 close() waits for AMQP replies. The underlying adapter can
+    # drop TCP on the I/O owner, returning unacknowledged deliveries to RabbitMQ.
+    connection._impl._terminate_stream(pika.exceptions.StreamLostError("lecture connection interrupted"))
+
+
+def _disconnect_broker(connection: pika.BlockingConnection | None) -> None:
+    if connection is None or connection.is_closed:
+        return
+    try:
+        _abort_broker_transport(connection)
+        # Process the local abort and let BlockingConnection clean up its I/O loop.
+        connection._flush_output(lambda: connection.is_closed)
+    except pika.exceptions.AMQPError:
+        pass
+
+
+def _watch_broker_interrupt(connection: pika.BlockingConnection, interrupted) -> None:
+    # Public Pika callbacks are deferred during synchronous AMQP RPCs. The
+    # adapter timer also runs while waiting for queue declarations or confirms.
+    adapter = connection._impl
+
+    def check():
+        if connection.is_closed:
+            return
+        if interrupted():
+            _abort_broker_transport(connection)
+        else:
+            adapter._adapter_call_later(.1, check)
+
+    adapter._adapter_call_later(.1, check)
+
+
 class OutCtx:
     def __init__(self) -> None:
         self.conn: Optional[pika.BlockingConnection] = None
@@ -158,8 +192,7 @@ class OutCtx:
 
     def close(self) -> None:
         try:
-            if self.conn and not self.conn.is_closed:
-                self.conn.close()
+            _disconnect_broker(self.conn)
         except Exception:
             pass
         self.conn = None
@@ -209,6 +242,7 @@ class LectureRuntime:
         self.in_conn: Optional[pika.BlockingConnection] = None
         self.in_ch: Optional[pika.channel.Channel] = None
 
+        self.stop_event = threading.Event()
         self.running: bool = False
         self.last_error: Optional[str] = None
 
@@ -222,12 +256,18 @@ _last_results: Dict[int, Dict[str, Any]] = {}  # lecture_id -> last result
 # -----------------------------
 # RabbitMQ helpers
 # -----------------------------
-def _make_blocking_conn(amqp_url: str) -> pika.BlockingConnection:
+def _make_blocking_conn(amqp_url: str, output: bool = False) -> pika.BlockingConnection:
     params = pika.URLParameters(amqp_url)
     params.heartbeat = 30
     params.blocked_connection_timeout = 30
-    params.connection_attempts = 3
-    params.retry_delay = 1
+    # Retry orchestration belongs to the stop-aware lecture/output loops.
+    # A single blocking TCP/AMQP handshake must also have a finite deadline.
+    params.socket_timeout = 2
+    params.stack_timeout = 5
+    params.connection_attempts = 1
+    params.retry_delay = 0
+    if output:
+        params.blocked_connection_timeout = 2
     return pika.BlockingConnection(params)
 
 
@@ -310,6 +350,148 @@ def notify_backend_stop(lecture_id: int, out_queue: str, run_id: str | None) -> 
 # -----------------------------
 # Consumer loop per lecture
 # -----------------------------
+class ResultPublisher:
+    """One output-channel owner; input heartbeats continue throughout retries.
+
+    At most prefetch results (including the active one) can be retained. The
+    serialized bytes and message ID are immutable across every retry. Stopping
+    releases waiters without ACK; the input broker owns redelivery.
+    """
+    def __init__(self, rt: LectureRuntime, capacity: int):
+        self.rt = rt
+        self.jobs = queue.Queue(maxsize=capacity)
+        self.slots = threading.BoundedSemaphore(capacity)
+        self.stopped = threading.Event()
+        self.lock = threading.Lock()
+        self.ready = concurrent.futures.Future()
+        self.thread = threading.Thread(target=self._run, name=f"out-{rt.lecture_id}", daemon=True)
+        self.thread.start()
+
+    def submit(self, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        with self.lock:
+            if self.stopped.is_set() or self.rt.stop_event.is_set():
+                raise RuntimeError("lecture_stopping")
+            if not self.slots.acquire(blocking=False):
+                raise RuntimeError("pending_results_limit")
+            done = concurrent.futures.Future()
+            self.jobs.put_nowait((body, payload.get("request_id"), payload.get("person_id"), done, time.monotonic()))
+            return done
+
+    def _wait_for_stop(self, delay):
+        deadline = time.monotonic() + delay
+        while not self.stopped.is_set() and not self.rt.stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self.stopped.wait(min(.1, remaining))
+        return True
+
+    def _run(self):
+        ctx = OutCtx()
+
+        def ensure_ready():
+            if ctx.conn and ctx.ch and not ctx.conn.is_closed and not ctx.ch.is_closed:
+                return
+            ctx.close()
+            ctx.conn = _make_blocking_conn(self.rt.out_amqp_url, True)
+            _watch_broker_interrupt(ctx.conn, lambda: self.stopped.is_set() or self.rt.stop_event.is_set())
+            ctx.ch = ctx.conn.channel()
+            ctx.ch.queue_declare(queue=self.rt.out_queue, durable=True)
+            ctx.ch.confirm_delivery()
+
+        try:
+            startup_attempt = 0
+            while not self.stopped.is_set() and not self.rt.stop_event.is_set():
+                try:
+                    ensure_ready()
+                    self.ready.set_result(True)
+                    break
+                except Exception as exc:
+                    startup_attempt += 1
+                    self.rt.last_error = f"OUT connect failed: {type(exc).__name__}"
+                    event("recognition_output_connecting", self.rt.lecture_id, run_id=self.rt.run_id,
+                          error_type=type(exc).__name__, attempt=startup_attempt)
+                    ctx.close()
+                    delay = (0.25, 0.5, 1.0)[startup_attempt - 1] if startup_attempt <= 3 else 2.0
+                    if self._wait_for_stop(delay):
+                        return
+            if not self.ready.done():
+                return
+            while not self.stopped.is_set() and not self.rt.stop_event.is_set():
+                try:
+                    body, request_id, person_id, done, submitted = self.jobs.get(timeout=0.1)
+                except queue.Empty:
+                    # Service the output connection's own heartbeat while idle.
+                    if ctx.conn and not ctx.conn.is_closed:
+                        try:
+                            ctx.conn.process_data_events(time_limit=0)
+                        except Exception:
+                            ctx.close()
+                    continue
+                confirmed = False
+                attempt = 0
+                try:
+                    while not self.stopped.is_set() and not self.rt.stop_event.is_set():
+                        attempt += 1
+                        started = time.monotonic()
+                        try:
+                            ensure_ready()
+                            if self.stopped.is_set() or self.rt.stop_event.is_set():
+                                break
+                            confirmation = ctx.ch.basic_publish(
+                                exchange="", routing_key=self.rt.out_queue, body=body,
+                                mandatory=True,
+                                properties=pika.BasicProperties(
+                                    delivery_mode=2, message_id=request_id, content_type="application/json",
+                                ),
+                            )
+                            # BlockingChannel waits for confirmation inside basic_publish.
+                            # Nacks and Basic.Return normally raise; False is also a failure.
+                            if confirmation is False:
+                                raise RuntimeError("result_nacked")
+                            confirmed = True
+                            event("recognition_published", self.rt.lecture_id, run_id=self.rt.run_id,
+                                  request_id=request_id, person_id=person_id, outcome="confirmed", attempt=attempt,
+                                  publish_confirm_ms=round((time.monotonic() - started) * 1000, 2),
+                                  result_wait_ms=round((time.monotonic() - submitted) * 1000, 2))
+                            break
+                        except Exception as exc:
+                            self.rt.last_error = f"OUT publish failed: {type(exc).__name__}"
+                            event("recognition_publish_failed", self.rt.lecture_id, run_id=self.rt.run_id,
+                                  request_id=request_id, person_id=person_id,
+                                  error_type=type(exc).__name__, attempt=attempt)
+                            ctx.close()
+                            delay = (0.25, 0.5, 1.0)[attempt - 1] if attempt <= 3 else 2.0
+                            if self._wait_for_stop(delay):
+                                break
+                finally:
+                    self.slots.release()
+                    done.set_result(confirmed)
+                    self.jobs.task_done()
+        finally:
+            if not self.ready.done():
+                self.ready.set_result(False)
+            ctx.close()  # All output Pika calls, including close, stay on this thread.
+            with self.lock:
+                self.stopped.set()
+            while True:
+                try:
+                    _, _, _, done, _ = self.jobs.get_nowait()
+                except queue.Empty:
+                    break
+                done.set_result(False)
+                self.slots.release()
+                self.jobs.task_done()
+
+    def close(self):
+        with self.lock:
+            self.stopped.set()
+        self.thread.join(timeout=6)
+        if self.thread.is_alive():
+            event("recognition_output_stopping", self.rt.lecture_id, run_id=self.rt.run_id)
+
+
 def run_lecture_consumer(rt: LectureRuntime) -> None:
     rt.running = True
 
@@ -337,44 +519,15 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
         thread_name_prefix=f"rec-{rt.lecture_id}",
     )
 
-    out_ctx = OutCtx()  # used only from pika IO thread via add_callback_threadsafe
+    output: ResultPublisher | None = None
+    backend_started = False
+    deliveries_lock = threading.Lock()
+    deliveries_idle = threading.Event()
+    deliveries_idle.set()
+    pending_deliveries = set()
+    reconnect_requested = threading.Event()
 
-    def ensure_out_ready() -> None:
-        if out_ctx.conn and out_ctx.ch and not out_ctx.conn.is_closed:
-            return
-        log.info("[lecture=%s] OUT creating connection", rt.lecture_id)
-        out_ctx.conn = _make_blocking_conn(rt.out_amqp_url)
-        out_ctx.ch = out_ctx.conn.channel()
-        out_ctx.ch.queue_declare(queue=rt.out_queue, durable=True)
-        log.info("[lecture=%s] OUT declared queue=%s", rt.lecture_id, rt.out_queue)
-
-    def publish_out(payload: Dict[str, Any]) -> bool:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        try:
-            ensure_out_ready()
-            assert out_ctx.ch is not None
-            out_ctx.ch.basic_publish(
-                exchange="",
-                routing_key=rt.out_queue,
-                body=body,
-            )
-            event("recognition_published", rt.lecture_id, request_id=payload.get("request_id"),
-                  person_id=payload.get("person_id"), outcome="queued")
-            return True
-        except Exception as e:
-            rt.last_error = f"OUT publish failed: {type(e).__name__}"
-            event("recognition_publish_failed", rt.lecture_id, request_id=payload.get("request_id"),
-                  person_id=payload.get("person_id"), error_type=type(e).__name__)
-            log.error(
-                "[lecture=%s] OUT publish FAILED queue=%s err=%r",
-                rt.lecture_id,
-                rt.out_queue,
-                type(e).__name__,
-            )
-            out_ctx.close()
-            return False
-
-    def do_recognize(body: bytes, content_type: Optional[str], headers: Optional[dict], ctx: str) -> Dict[str, Any]:
+    def do_recognize(body: bytes, content_type: Optional[str], headers: Optional[dict], ctx: str, submitted: float) -> Dict[str, Any]:
         """CPU-bound work: runs in executor thread. No pika access here.
 
         Поддерживает два формата сообщения:
@@ -382,6 +535,8 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
         - JSON-объект в body с ключом image_b64 (legacy).
         """
         started = time.monotonic()
+        reset_inference_metrics()
+        worker_queue_wait_ms = (started - submitted) * 1000
         request_id = request_id_from_message(body, content_type, headers)
         outcome = "no_face"
         person_id = None
@@ -469,7 +624,8 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
         finally:
             fields = {"request_id": request_id, "outcome": outcome,
                       "duration_ms": round((time.monotonic() - started) * 1000, 2),
-                      "face_count": face_count}
+                      "face_count": face_count, "worker_queue_wait_ms": round(worker_queue_wait_ms, 2),
+                      **{key: round(value, 2) for key, value in inference_metrics().items()}}
             if threshold_used is not None:
                 fields["threshold"] = threshold_used
             if best_score is not None:
@@ -480,28 +636,42 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
                 fields["person_id"] = person_id
             event("recognition_result", rt.lecture_id, **fields)
 
+    def declare_input_queue(*, passive=True) -> bool:
+        try:
+            if passive:
+                rt.in_ch.queue_declare(queue=rt.in_queue, passive=True)
+            else:
+                rt.in_ch.queue_declare(queue=rt.in_queue, durable=True)
+        except pika.exceptions.ChannelClosedByBroker as exc:
+            if exc.reply_code != 404:
+                raise
+            # Tracking ends a run by deleting its queue. A broker-confirmed
+            # absence is terminal, while a lost connection goes through retry.
+            event("recognition_input_queue_missing", rt.lecture_id, run_id=rt.run_id)
+            return False
+        return True
+
+    def wait_for_output(publisher: ResultPublisher) -> bool:
+        queue_check_interval = 1.0
+        next_queue_check = time.monotonic() + queue_check_interval
+        waited = False
+        while not rt.stop_event.is_set() and (not publisher.ready.done() or not deliveries_idle.is_set()):
+            rt.in_conn.process_data_events(time_limit=.1)
+            if rt.stop_event.is_set():
+                return False
+            waited = True
+            now = time.monotonic()
+            if now >= next_queue_check:
+                # There is no registered consumer yet to receive Basic.Cancel.
+                if not declare_input_queue():
+                    return False
+                next_queue_check = now + queue_check_interval
+        if rt.stop_event.is_set() or not publisher.ready.result():
+            return False
+        # Catch a deletion between the last check and output becoming ready.
+        return not waited or declare_input_queue()
+
     try:
-        rt.in_conn = _make_blocking_conn(rt.in_amqp_url)
-        rt.in_ch = rt.in_conn.channel()
-        if rt.run_id is None:
-            rt.in_ch.queue_declare(queue=rt.in_queue, durable=True)
-        else:
-            # Tracking owns the run-specific queue and its arguments.
-            rt.in_ch.queue_declare(queue=rt.in_queue, passive=True)
-        rt.in_ch.basic_qos(prefetch_count=num_workers)
-
-        # The backend consumes this queue as soon as it receives the start
-        # notification. Declare it first, even if no face has matched yet.
-        ensure_out_ready()
-        log.info(
-            "[lecture=%s] consumer started in_queue=%s out_queue=%s workers=%s",
-            rt.lecture_id,
-            rt.in_queue,
-            rt.out_queue,
-            num_workers,
-        )
-        notify_backend_start(rt.lecture_id, rt.out_queue, rt.run_id)
-
         def on_message(ch, method, props, body: bytes):
             delivery_tag = method.delivery_tag
             ctx = str(delivery_tag)
@@ -510,61 +680,142 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
             request_id = request_id_from_message(body, content_type, headers)
             event("crop_received", rt.lecture_id, request_id=request_id, bytes=len(body))
 
-            future = executor.submit(do_recognize, body, content_type, headers, ctx)
+            completion = object()
+            with deliveries_lock:
+                pending_deliveries.add(completion)
+                deliveries_idle.clear()
 
-            def finalize(result: Dict[str, Any]):
-                """Runs on pika IO thread — safe to touch channel/connection."""
-                with _last_results_lock:
-                    _last_results[rt.lecture_id] = result
-                # Не публикуем "пустое" распознавание — backend всё равно отбросит из-за
-                # FK-ограничения на user_id, и мы только спамим логами. ack даём всегда,
-                # иначе сообщение зависнет в очереди.
-                if result.get("person_id"):
-                    if not publish_out(result):
-                        rt.last_error = "OUT publish failed (will retry on next message)"
+            def finish_delivery():
+                with deliveries_lock:
+                    pending_deliveries.discard(completion)
+                    if not pending_deliveries:
+                        deliveries_idle.set()
+
+            # Capture this exact input connection/channel; a late completion must
+            # never ACK a delivery tag on a replacement connection.
+            connection = rt.in_conn
+            retry_signal = reconnect_requested
+            if rt.stop_event.is_set() or retry_signal.is_set():
+                finish_delivery()
+                return
+            submitted = time.monotonic()
+            future = executor.submit(do_recognize, body, content_type, headers, ctx, submitted)
+
+            def ack_if_active():
+                if rt.stop_event.is_set() or retry_signal.is_set() or connection.is_closed or ch.is_closed:
+                    return
+                ch.basic_ack(delivery_tag=delivery_tag)
+
+            def schedule_ack():
+                if rt.stop_event.is_set() or connection.is_closed:
+                    return
                 try:
-                    ch.basic_ack(delivery_tag=delivery_tag)
+                    connection.add_callback_threadsafe(ack_if_active)
                 except Exception:
-                    log.exception("[lecture=%s] ack failed tag=%s", rt.lecture_id, delivery_tag)
+                    event("recognition_ack_deferred", rt.lecture_id, request_id=request_id, run_id=rt.run_id)
+
+            def published(done):
+                if done.result():
+                    schedule_ack()
+                else:
+                    event("recognition_unacked_on_stop", rt.lecture_id, request_id=request_id, run_id=rt.run_id)
+                finish_delivery()
 
             def on_done(fut: concurrent.futures.Future):
                 try:
                     result = fut.result()
+                except concurrent.futures.CancelledError:
+                    finish_delivery()
+                    return
                 except Exception:
                     log.exception("[lecture=%s] future error", rt.lecture_id)
                     result = {"lecture_id": rt.lecture_id, "person_id": None, "request_id": request_id}
+                with _last_results_lock:
+                    _last_results[rt.lecture_id] = result
+                if not result.get("person_id"):
+                    schedule_ack()
+                    finish_delivery()
+                    return
+                if rt.stop_event.is_set() or connection.is_closed:
+                    finish_delivery()
+                    return  # Broker will redeliver the unacknowledged input crop.
                 try:
-                    rt.in_conn.add_callback_threadsafe(lambda: finalize(result))
-                except Exception:
-                    log.exception("[lecture=%s] add_callback_threadsafe failed", rt.lecture_id)
+                    output.submit(result).add_done_callback(published)
+                except Exception as exc:
+                    event("recognition_output_rejected", rt.lecture_id, request_id=request_id,
+                          run_id=rt.run_id, error_type=type(exc).__name__)
+                    # The input owner drops this connection and retries the same
+                    # lecture run. Keep every rejected delivery unacknowledged.
+                    retry_signal.set()
+                    finish_delivery()
 
             future.add_done_callback(on_done)
 
-        rt.in_ch.basic_consume(queue=rt.in_queue, on_message_callback=on_message)
-        rt.in_ch.start_consuming()
+        reconnect_attempt = 0
+        while not rt.stop_event.is_set():
+            try:
+                if rt.in_conn is None:
+                    reconnect_requested = threading.Event()
+                    rt.in_conn = _make_blocking_conn(rt.in_amqp_url)
+                    _watch_broker_interrupt(rt.in_conn, lambda retry=reconnect_requested:
+                                            rt.stop_event.is_set() or retry.is_set())
+                    if rt.stop_event.is_set():
+                        break
+                    rt.in_ch = rt.in_conn.channel()
+                    if not declare_input_queue(passive=rt.run_id is not None or backend_started):
+                        break
+                    rt.in_ch.basic_qos(prefetch_count=num_workers)
+                if rt.stop_event.is_set():
+                    break
+                if output is None:
+                    output = ResultPublisher(rt, num_workers)
+                # Keep the prefetch bound across connection generations and
+                # service input heartbeats while the output owner catches up.
+                if not wait_for_output(output) or rt.stop_event.is_set():
+                    break
+                if not backend_started:
+                    notify_backend_start(rt.lecture_id, rt.out_queue, rt.run_id)
+                    backend_started = True
+                    log.info("[lecture=%s] consumer ready in_queue=%s out_queue=%s workers=%s",
+                             rt.lecture_id, rt.in_queue, rt.out_queue, num_workers)
+                if rt.stop_event.is_set():
+                    break
+                rt.in_ch.basic_consume(queue=rt.in_queue, on_message_callback=on_message)
+                if rt.stop_event.is_set():
+                    break
+                rt.in_ch.start_consuming()
+                if rt.stop_event.is_set():
+                    break
+                raise pika.exceptions.StreamLostError("input consumer exited")
+            except Exception as exc:
+                if rt.stop_event.is_set():
+                    break
+                rt.last_error = type(exc).__name__
+                event("recognition_input_reconnecting", rt.lecture_id, run_id=rt.run_id,
+                      error_type=type(exc).__name__)
+                _disconnect_broker(rt.in_conn)
+                rt.in_conn = None
+                rt.in_ch = None
+                reconnect_attempt += 1
+                if rt.stop_event.wait(min(2.0, .25 * reconnect_attempt)):
+                    break
 
     except Exception as e:
         rt.last_error = type(e).__name__
         log.exception("[lecture=%s] consumer stopped with error", rt.lecture_id)
 
     finally:
-        notify_backend_stop(rt.lecture_id, rt.out_queue, rt.run_id)
-
+        rt.stop_event.set()
+        # Stop ACKs first and close on the input owner to release unacked crops.
+        _disconnect_broker(rt.in_conn)
+        if output is not None:
+            output.close()
         try:
             executor.shutdown(wait=True, cancel_futures=True)
         except Exception:
             pass
-
-        try:
-            out_ctx.close()
-        except Exception:
-            pass
-
-        try:
-            if rt.in_conn and not rt.in_conn.is_closed:
-                rt.in_conn.close()
-        except Exception:
-            pass
+        if backend_started:
+            notify_backend_stop(rt.lecture_id, rt.out_queue, rt.run_id)
 
         rt.in_conn = None
         rt.in_ch = None
@@ -668,6 +919,10 @@ def lecture_start(payload: LectureStartIn):
                 "out_queue": existing.out_queue,
             }
 
+        if existing and existing.running:
+            # A new run retires old retries even if the old input connection is reconnecting.
+            existing.stop_event.set()
+
         rt = LectureRuntime(
             lecture_id=payload.lecture_id,
             in_amqp_url=payload.in_amqp_url,
@@ -709,24 +964,11 @@ def lecture_stop(payload: LectureStopIn):
         if not rt:
             return {"ok": True, "status": "not_found", "lecture_id": payload.lecture_id}
 
-        conn = rt.in_conn
-        ch = rt.in_ch
+        rt.stop_event.set()
         out_queue = rt.out_queue
 
-    if conn and ch and (not conn.is_closed) and (not ch.is_closed):
-        try:
-            conn.add_callback_threadsafe(ch.stop_consuming)
-            return {
-                "ok": True,
-                "status": "stopping",
-                "lecture_id": payload.lecture_id,
-                "out_queue": out_queue,
-            }
-        except Exception as e:
-            rt.last_error = type(e).__name__
-            return {"ok": False, "error": type(e).__name__, "lecture_id": payload.lecture_id}
-
-    return {"ok": True, "status": "not_running", "lecture_id": payload.lecture_id, "out_queue": out_queue}
+    return {"ok": True, "status": "stopping" if rt.running else "not_running",
+            "lecture_id": payload.lecture_id, "out_queue": out_queue}
 
 
 @app.get("/api/lecture/status")
