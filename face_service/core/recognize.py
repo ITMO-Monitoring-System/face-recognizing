@@ -15,6 +15,9 @@ from .retina_embending import embed_crop_direct, get_face_embeddings, get_target
 
 log = logging.getLogger(__name__)
 DEFAULT_RECOGNITION_THRESHOLD = float(os.getenv("FACE_RECOGNITION_THRESHOLD", "0.55"))
+MIN_SCORE_MARGIN = float(os.getenv("FACE_RECOGNITION_MIN_MARGIN", "0"))
+if not 0 <= MIN_SCORE_MARGIN <= 2:
+    raise ValueError("FACE_RECOGNITION_MIN_MARGIN must be between 0 and 2")
 DIRECT_RECOGNITION = os.getenv("FACE_DIRECT_RECOGNITION", "0") == "1"
 
 
@@ -73,13 +76,14 @@ def _match_face(
     group_starts: np.ndarray,
     unique_pids: list[str],
     already_normalized: bool = False,
-) -> tuple[str, float]:
+) -> tuple[str, float, float | None]:
     emb_norm = emb if already_normalized else emb / (np.linalg.norm(emb) + 1e-9)
     sims = emb_matrix @ emb_norm  # (N,)
     # Per-pid best score via segmented max
     per_pid = np.maximum.reduceat(sims, group_starts)
     best_idx = int(np.argmax(per_pid))
-    return unique_pids[best_idx], float(per_pid[best_idx])
+    runner_up = float(np.partition(per_pid, -2)[-2]) if len(per_pid) > 1 else None
+    return unique_pids[best_idx], float(per_pid[best_idx]), runner_up
 
 
 def recognize_bgr(
@@ -112,14 +116,16 @@ def _match_faces(
         emb = face["embedding"]
 
         if emb_matrix is None:
-            best_id, best_score = None, -1.0
+            best_id, best_score, runner_up = None, -1.0, None
         else:
-            best_id, best_score = _match_face(
+            best_id, best_score, runner_up = _match_face(
                 emb, emb_matrix, group_starts, unique_pids,
                 already_normalized=already_normalized,
             )
 
-        match = best_score >= threshold
+        margin = best_score - runner_up if runner_up is not None else None
+        ambiguous = best_score >= threshold and margin is not None and (margin == 0 or margin < MIN_SCORE_MARGIN)
+        match = best_id is not None and best_score >= threshold and not ambiguous
         results.append(
             {
                 "bbox": face["bbox"],
@@ -127,6 +133,9 @@ def _match_faces(
                 "confidence": round(best_score, 4),
                 "score": round(best_score, 4),
                 "matched": match,
+                "outcome": "match" if match else "ambiguous_match" if ambiguous else "no_match",
+                "runner_up_score": runner_up,
+                "score_margin": margin,
                 "det_score": round(float(face.get("det_score", 0.0)), 4),
             }
         )
@@ -207,7 +216,7 @@ def recognize_target_crop(
             if face is None:
                 return [], face_count, "target_unresolved"
             faces = _match_faces([face], persons_index, threshold)
-            return faces, face_count, None if faces[0]["matched"] else "no_match"
+            return faces, face_count, None if faces[0]["matched"] else faces[0]["outcome"]
 
         return [], 0, "no_face"
 

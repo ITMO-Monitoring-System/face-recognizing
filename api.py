@@ -31,6 +31,7 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from face_service.core import recognize
+from face_service.core.feedback import CropIdentity, FeedbackBuffer
 from face_service.core.recognize import (
     DEFAULT_RECOGNITION_THRESHOLD,
     best_embedding_bytes,
@@ -213,6 +214,12 @@ class LectureStopIn(BaseModel):
     lecture_id: int
 
 
+class LectureFeedbackIn(BaseModel):
+    lecture_id: int
+    run_id: str
+    request_ids: list[str] = Field(max_length=128)
+
+
 # -----------------------------
 # Runtime state
 # -----------------------------
@@ -237,6 +244,7 @@ class LectureRuntime:
         self.out_amqp_url = out_amqp_url
         self.out_queue = out_queue
         self.threshold = threshold
+        self.feedback = FeedbackBuffer()
 
         self.thread: Optional[threading.Thread] = None
         self.in_conn: Optional[pika.BlockingConnection] = None
@@ -245,6 +253,10 @@ class LectureRuntime:
         self.stop_event = threading.Event()
         self.running: bool = False
         self.last_error: Optional[str] = None
+
+    def request_stop(self) -> None:
+        self.stop_event.set()
+        self.feedback.close()
 
 
 _lectures: Dict[int, LectureRuntime] = {}
@@ -527,7 +539,8 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
     pending_deliveries = set()
     reconnect_requested = threading.Event()
 
-    def do_recognize(body: bytes, content_type: Optional[str], headers: Optional[dict], ctx: str, submitted: float) -> Dict[str, Any]:
+    def do_recognize(body: bytes, content_type: Optional[str], headers: Optional[dict], ctx: str,
+                     submitted: float, crop_identity: CropIdentity | None) -> Dict[str, Any]:
         """CPU-bound work: runs in executor thread. No pika access here.
 
         Поддерживает два формата сообщения:
@@ -544,6 +557,8 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
         faces = []
         face_count = 0
         best_score = None
+        runner_up_score = None
+        score_margin = None
         detection_score = None
         captured_at = None
         try:
@@ -591,16 +606,14 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
                 if best_match:
                     person_id = best_match.get("person_id")
                     detection_score = best_match.get("det_score")
-                outcome = "match" if person_id else "no_match"
-                valid_scores = []
-                for face in faces:
-                    try:
-                        score = face.get("confidence")
-                        valid_scores.append(float(score if score is not None else face.get("score")))
-                    except (TypeError, ValueError):
-                        pass
-                if valid_scores:
-                    best_score = round(max(valid_scores), 4)
+                ambiguous = [face for face in faces if face.get("outcome") == "ambiguous_match"]
+                outcome = "match" if person_id else "ambiguous_match" if ambiguous else "no_match"
+                candidates = [face for face in faces if isinstance(face.get("score"), (int, float))]
+                reported = best_match or max(ambiguous or candidates, key=lambda face: face["score"], default=None)
+                if reported is not None:
+                    best_score = reported.get("score", reported.get("confidence"))
+                    runner_up_score = reported.get("runner_up_score")
+                    score_margin = reported.get("score_margin")
 
                 # INFO-лог при no-match: видно best_score чтобы понять near-miss или совсем нет.
                 if person_id is None:
@@ -630,10 +643,15 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
                 fields["threshold"] = threshold_used
             if best_score is not None:
                 fields["best_score"] = best_score
+            if score_margin is not None:
+                fields["runner_up_score"] = round(runner_up_score, 6)
+                fields["score_margin"] = round(score_margin, 6)
             if detection_score is not None:
                 fields["detection_score"] = detection_score
             if outcome == "match" and person_id:
                 fields["person_id"] = person_id
+            else:
+                rt.feedback.remember(crop_identity, outcome)
             event("recognition_result", rt.lecture_id, **fields)
 
     def declare_input_queue(*, passive=True) -> bool:
@@ -678,6 +696,7 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
             content_type = getattr(props, "content_type", None) if props else None
             headers = getattr(props, "headers", None) if props else None
             request_id = request_id_from_message(body, content_type, headers)
+            crop_identity = CropIdentity.from_message(rt.run_id, request_id, body, content_type, headers)
             event("crop_received", rt.lecture_id, request_id=request_id, bytes=len(body))
 
             completion = object()
@@ -699,7 +718,7 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
                 finish_delivery()
                 return
             submitted = time.monotonic()
-            future = executor.submit(do_recognize, body, content_type, headers, ctx, submitted)
+            future = executor.submit(do_recognize, body, content_type, headers, ctx, submitted, crop_identity)
 
             def ack_if_active():
                 if rt.stop_event.is_set() or retry_signal.is_set() or connection.is_closed or ch.is_closed:
@@ -716,6 +735,7 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
 
             def published(done):
                 if done.result():
+                    rt.feedback.remember(crop_identity, "match")
                     schedule_ack()
                 else:
                     event("recognition_unacked_on_stop", rt.lecture_id, request_id=request_id, run_id=rt.run_id)
@@ -805,7 +825,7 @@ def run_lecture_consumer(rt: LectureRuntime) -> None:
         log.exception("[lecture=%s] consumer stopped with error", rt.lecture_id)
 
     finally:
-        rt.stop_event.set()
+        rt.request_stop()
         # Stop ACKs first and close on the input owner to release unacked crops.
         _disconnect_broker(rt.in_conn)
         if output is not None:
@@ -921,7 +941,7 @@ def lecture_start(payload: LectureStartIn):
 
         if existing and existing.running:
             # A new run retires old retries even if the old input connection is reconnecting.
-            existing.stop_event.set()
+            existing.request_stop()
 
         rt = LectureRuntime(
             lecture_id=payload.lecture_id,
@@ -957,6 +977,15 @@ def lecture_start(payload: LectureStartIn):
     }
 
 
+@app.post("/api/lecture/feedback")
+def lecture_feedback(payload: LectureFeedbackIn):
+    with _lectures_lock:
+        rt = _lectures.get(payload.lecture_id)
+        if rt is None or rt.run_id != payload.run_id or rt.stop_event.is_set():
+            return {"outcomes": []}
+    return {"outcomes": rt.feedback.find(payload.request_ids)}
+
+
 @app.post("/api/lecture/stop")
 def lecture_stop(payload: LectureStopIn):
     with _lectures_lock:
@@ -964,7 +993,7 @@ def lecture_stop(payload: LectureStopIn):
         if not rt:
             return {"ok": True, "status": "not_found", "lecture_id": payload.lecture_id}
 
-        rt.stop_event.set()
+        rt.request_stop()
         out_queue = rt.out_queue
 
     return {"ok": True, "status": "stopping" if rt.running else "not_running",

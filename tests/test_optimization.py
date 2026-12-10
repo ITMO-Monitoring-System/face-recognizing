@@ -229,7 +229,25 @@ def test_prebuilt_index_works_without_source_gallery(monkeypatch):
     assert recognize.recognize_bgr(img, {}, prebuilt_index=index) == recognize.recognize_bgr(img, persons)
 
 
-def _consume_message(monkeypatch, body, content_type, headers, persons):
+def test_score_margin_uses_distinct_people_and_single_person_has_no_margin(monkeypatch):
+    face = {"embedding": np.array([1., 0.]), "bbox": [0, 0, 10, 10]}
+    monkeypatch.setattr(recognize, "MIN_SCORE_MARGIN", .08)
+    alice = [np.array([1., 0.]), np.array([.99, .14])]
+    for gallery, expected in (
+        ({"alice": alice, "bob": [np.array([.8, .6])]}, "match"),
+        ({"alice": alice, "bob": [np.array([.96, .28])]}, "ambiguous_match"),
+        ({"alice": alice}, "match"),
+        ({"bob": [np.array([0., 1.])]}, "no_match"),
+    ):
+        result, = recognize._match_faces([face], recognize.build_persons_index(gallery), .45)
+        assert result["outcome"] == expected
+        if "alice" in gallery and len(gallery) > 1:
+            assert result["runner_up_score"] == pytest.approx(gallery["bob"][0][0])
+        else:
+            assert result["runner_up_score"] is None
+
+
+def _consume_message(monkeypatch, body, content_type, headers, persons, feedback=None):
     events = []
     results = []
     run_id = "bf2bbb99-22b0-49e4-9bda-16b1d4252dc1"
@@ -278,10 +296,14 @@ def _consume_message(monkeypatch, body, content_type, headers, persons):
             assert kwargs["properties"].delivery_mode == 2
             assert kwargs["properties"].message_id == json.loads(kwargs["body"])["request_id"]
             events.append(("publish", kwargs["routing_key"], json.loads(kwargs["body"])))
+            if feedback is not None:
+                assert rt.feedback.find(["crop-7"]) == []
             events.append(("confirm",))
         def basic_ack(self, **kwargs):
             self.check_owner()
             events.append(("ack", kwargs["delivery_tag"]))
+            if feedback is not None:
+                feedback.extend(rt.feedback.find(["crop-7"]))
             acked.set()
     class Connection(BrokerTransportStub):
         is_closed = False
@@ -305,8 +327,96 @@ def _consume_message(monkeypatch, body, content_type, headers, persons):
     monkeypatch.setattr(api, "_make_blocking_conn", lambda *a: Connection())
     api.run_lecture_consumer(rt)
     assert not rt.running
+    if feedback is not None:
+        assert rt.feedback.find(["crop-7"]) == []
+        rt.feedback.remember(api.CropIdentity(run_id, "stream", 4, 9, "crop-7"), "match")
+        assert rt.feedback.find(["crop-7"]) == []
     result, = results
     return events, result
+
+
+@pytest.mark.parametrize("matched", [False, True])
+def test_crop_feedback_waits_for_confirmed_match(monkeypatch, matched):
+    run_id = "bf2bbb99-22b0-49e4-9bda-16b1d4252dc1"
+    metadata = dict(request_id="crop-7", run_id=run_id, stream_id="stream", track_id=4, frame_sequence=9)
+    monkeypatch.setattr(api, "recognize_bytes", lambda *a, **k: [
+        {"person_id": "123" if matched else None, "matched": matched, "score": .9 if matched else .2},
+    ])
+    feedback = []
+    _consume_message(monkeypatch, b"jpeg", "image/jpeg", metadata, {"123": [np.array([1., 0.])]}, feedback)
+    assert feedback == [{**metadata, "outcome": "match" if matched else "no_match"}]
+
+
+def test_feedback_http_returns_only_requested_ids_from_current_run(monkeypatch, client):
+    runtime = api.LectureRuntime(12, "in", "i", "out", "o", .45, "r1")
+    runtime.feedback = api.FeedbackBuffer(limit=2)
+    for sequence in (1, 2, 3):
+        runtime.feedback.remember(api.CropIdentity("r1", "stream", 1, sequence, str(sequence)), "no_match")
+    monkeypatch.setattr(api, "_lectures", {12: runtime})
+    for run_id, expected in (("old", []), ("r1", ["3"])):
+        response = client.post("/api/lecture/feedback", json={
+            "lecture_id": 12, "run_id": run_id, "request_ids": ["1", "3", "3", "unknown"],
+        })
+        assert response.status_code == 200
+        assert [item["request_id"] for item in response.json()["outcomes"]] == expected
+
+
+def test_exact_tie_at_threshold_is_ambiguous_and_does_not_publish(monkeypatch):
+    monkeypatch.setattr(recognize, "MIN_SCORE_MARGIN", 0)
+    face = {"embedding": np.array([1., 0.]), "bbox": [0, 0, 10, 10]}
+    monkeypatch.setattr(api, "recognize_bytes", lambda *a, **k: recognize._match_faces(
+        [face], k["prebuilt_index"], k["threshold"],
+    ))
+    events, result = _consume_message(monkeypatch, b"jpeg", "image/jpeg", {"request_id": "tie"}, {
+        "alice": [np.array([1., 0.])], "bob": [np.array([1., 0.])],
+    })
+    assert result["outcome"] == "ambiguous_match"
+    assert result["score_margin"] == 0
+    assert result["runner_up_score"] == pytest.approx(result["best_score"])
+    assert not any(event[0] == "publish" for event in events)
+    assert ("ack", 7) in events
+
+
+@pytest.mark.parametrize("binary", [False, True])
+@pytest.mark.parametrize(("rival", "margin", "expected"), [
+    ([.8, .6], .08, "match"),
+    ([1., 0.], 0, "ambiguous_match"),
+    ([.96, .28], .08, "ambiguous_match"),
+])
+def test_direct_recognition_keeps_result_contract_and_rejects_ambiguous_matches(
+        monkeypatch, binary, rival, margin, expected):
+    monkeypatch.setattr(recognize, "DIRECT_RECOGNITION", True)
+    monkeypatch.setattr(recognize, "MIN_SCORE_MARGIN", margin)
+    embed = Mock(return_value=[{
+        "embedding": np.array([1., 0.], dtype=np.float32), "bbox": [0, 0, 16, 12], "det_score": 1.0,
+    }])
+    monkeypatch.setattr(recognize, "embed_crop_direct", embed)
+    monkeypatch.setattr(recognize, "recognize_target_crop", Mock(side_effect=AssertionError))
+    ok, jpeg = cv2.imencode(".jpg", np.zeros((12, 16, 3), dtype=np.uint8))
+    assert ok
+    metadata = {"type": "face_head_crop", "request_id": "direct-crop"}
+    body = jpeg.tobytes() if binary else json.dumps({
+        **metadata, "image_b64": base64.b64encode(jpeg.tobytes()).decode("ascii"),
+    }).encode()
+    events, result = _consume_message(
+        monkeypatch, body, "image/jpeg" if binary else "application/json", metadata if binary else {}, {
+            "alice": [np.array([1., 0.]), np.array([.99, .14])],
+            "bob": [np.array(rival)],
+        },
+    )
+    embed.assert_called_once()
+    assert embed.call_args.args[0].shape == (12, 16, 3)
+    assert result["outcome"] == expected
+    assert result["runner_up_score"] == pytest.approx(rival[0])
+    published = [event[2] for event in events if event[0] == "publish"]
+    if expected == "match":
+        payload, = published
+        assert payload["person_id"] == "alice"
+        assert payload["request_id"] == "direct-crop"
+        assert set(payload) == {"lecture_id", "person_id", "request_id", "observed_at", "run_id"}
+    else:
+        assert published == []
+    assert ("ack", 7) in events
 
 
 @pytest.mark.parametrize("binary", [False, True])
@@ -722,9 +832,13 @@ def test_stop_while_input_is_reconnecting_sets_the_stop_signal(client):
     rt = api.LectureRuntime(12, "in", "i", "out", "o", .5, "r1")
     rt.running = True
     api._lectures[12] = rt
+    crop = api.CropIdentity("r1", "stream", 1, 1, "crop")
+    rt.feedback.remember(crop, "no_match")
     result = client.post("/api/lecture/stop", json={"lecture_id": 12})
     assert result.json()["status"] == "stopping"
     assert rt.stop_event.is_set()
+    rt.feedback.remember(crop, "match")  # An in-flight result may outlive the stop request.
+    assert rt.feedback.find(["crop"]) == []
 
 
 def test_new_run_stops_retries_from_the_superseded_runtime(client, monkeypatch):
@@ -732,6 +846,7 @@ def test_new_run_stops_retries_from_the_superseded_runtime(client, monkeypatch):
                              "bf2bbb99-22b0-49e4-9bda-16b1d4252dc1")
     old.running = True
     api._lectures[12] = old
+    old.feedback.remember(api.CropIdentity(old.run_id, "stream", 1, 1, "old-crop"), "no_match")
     monkeypatch.setattr(api, "resolve_out_amqp_url_from_env", lambda: "amqp://out")
     monkeypatch.setattr(api, "resolve_out_queue_for_lecture", lambda _: "new.out")
     monkeypatch.setattr(api, "_test_rabbit_connect", lambda *a: None)
@@ -746,7 +861,11 @@ def test_new_run_stops_retries_from_the_superseded_runtime(client, monkeypatch):
         "in_queue": "new.in", "run_id": "bf2bbb99-22b0-49e4-9bda-16b1d4252dc2"})
     assert result.status_code == 200 and result.json()["status"] == "started"
     assert old.stop_event.is_set()
-    assert api._lectures[12].run_id.endswith("2dc2")
+    assert old.feedback.find(["old-crop"]) == []
+    current = api._lectures[12]
+    assert current.run_id.endswith("2dc2")
+    current.feedback.remember(api.CropIdentity(current.run_id, "stream", 1, 1, "new-crop"), "match")
+    assert len(current.feedback.find(["new-crop"])) == 1
 
 
 @pytest.mark.parametrize("input_failures,output_failures", [(1, 0), (0, 1), (1, 1)])
