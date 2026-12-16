@@ -4,6 +4,7 @@ import json
 import queue
 import time
 import threading
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -44,15 +45,40 @@ class BrokerTransportStub:
 class MemoryRedis:
     def __init__(self):
         self.data = {}
+        self.expiry = {}
 
-    def set(self, key, value):
+    def scan_iter(self, **kwargs):
+        return iter(list(self.data))
+
+    def exists(self, key):
+        return key in self.data
+
+    def persist(self, key):
+        return self.expiry.pop(key, None) is not None
+
+    def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.data:
+            return None
         self.data[key] = value
+        if ex:
+            self.expiry[key] = ex
+        return True
 
     def get(self, key):
         return self.data.get(key)
 
     def delete(self, key):
+        self.expiry.pop(key, None)
         return int(self.data.pop(key, None) is not None)
+
+    def hget(self, key, field):
+        return self.data.get(key, {}).get(field)
+
+    def hset(self, key, field, value):
+        self.data.setdefault(key, {})[field] = value
+
+    def hdel(self, key, field):
+        self.data.get(key, {}).pop(field, None)
 
 
 @pytest.fixture
@@ -95,6 +121,88 @@ def test_repeated_start_skips_external_work(client, monkeypatch):
         "lecture_id": 12, "in_amqp_url": "amqp://unused", "in_queue": "in"}).json() == {
         "ok": True, "status": "already_running", "lecture_id": 12,
         "in_queue": "old.in", "out_queue": "old.out"}
+
+
+def test_drain_status_resumes_a_lost_success_and_rejects_stale_requests(client, monkeypatch):
+    run_id = "bf2bbb99-22b0-49e4-9bda-16b1d4252dc1"
+    payload = {"lecture_id": 12, "run_id": run_id}
+    rt = api.LectureRuntime(12, "in", "i", "out", "o", .5, run_id, drain_version=1)
+    rt.running = True
+    api._lectures[12] = rt
+
+    pending = client.post("/api/lecture/drain", json=payload)
+    assert pending.status_code == 202
+    assert pending.json()["completed"] is False
+    assert rt.drain_requested.is_set() and not rt.stop_event.is_set()
+    assert client.post("/api/lecture/stop", json={"lecture_id": 12}).status_code == 409
+    assert client.post("/api/lecture/drain", json={
+        **payload, "run_id": "bf2bbb99-22b0-49e4-9bda-16b1d4252dc2",
+    }).status_code == 409
+
+    rt.drain_error = "input_queue_missing"
+    missing_queue = client.post("/api/lecture/drain", json=payload)
+    assert missing_queue.status_code == 409
+    assert missing_queue.json()["detail"] == "input_queue_missing"
+
+    del api._lectures[12]
+    monkeypatch.setattr(api, "backend_drain_state", lambda *args: False)
+    assert client.post("/api/lecture/drain", json=payload).status_code == 404
+    monkeypatch.setattr(api, "backend_drain_state", lambda *args: True)
+    completed = client.post("/api/lecture/drain", json=payload)
+    assert completed.status_code == 200
+    assert completed.json() == {"run_id": run_id, "drain_version": 1, "completed": True}
+
+
+@pytest.mark.parametrize("backend_state", ["started", "legacy", "interrupted"])
+def test_drain_start_negotiates_before_running_the_consumer(client, monkeypatch, backend_state):
+    run_id = "bf2bbb99-22b0-49e4-9bda-16b1d4252dc1"
+    monkeypatch.setattr(api, "resolve_out_amqp_url_from_env", lambda: "amqp://out")
+    monkeypatch.setattr(api, "resolve_out_queue_for_lecture", lambda _: "results.12")
+    monkeypatch.setattr(api, "_test_rabbit_connect", lambda *_: None)
+    monkeypatch.setattr(api, "backend_cfg", lambda: ("http://backend", "/start", "/stop"))
+    monkeypatch.setattr(api.requests, "get", lambda *a, **k: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"users_data": []},
+    ))
+    acknowledged = ("Consumer started" if backend_state == "legacy" else
+                    {"drain_version": 1, "completed": False, "state": backend_state})
+    backend_post = Mock(return_value=SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: acknowledged,
+        status_code=409 if backend_state == "interrupted" else 200,
+    ))
+    monkeypatch.setattr(api.requests, "post", backend_post)
+    started = []
+    monkeypatch.setattr(api, "gallery_state", lambda *_: "running" if backend_post.called else "unregistered")
+
+    class Thread:
+        def __init__(self, *, target, args, daemon):
+            self.rt, = args
+
+        def start(self):
+            assert backend_post.call_count == 1
+            started.append(self.rt.run_id)
+
+    monkeypatch.setattr(api, "threading", SimpleNamespace(Thread=Thread, Event=threading.Event))
+    payload = {"lecture_id": 12, "in_amqp_url": "amqp://in", "in_queue": "crops.12",
+               "run_id": run_id, "drain_version": 1}
+    response = client.post("/api/lecture/start", json=payload)
+    assert backend_post.call_args_list[0].args == ("http://backend/start",)
+    assert backend_post.call_args_list[0].kwargs["json"] == {
+        "lecture_id": 12, "run_id": run_id, "queue": "results.12", "drain_version": 1,
+    }
+    if backend_state == "started":
+        assert response.status_code == 200 and response.json()["drain_version"] == 1
+        assert started == [run_id]
+        assert client.post("/api/lecture/start", json=payload).json()["status"] == "already_running"
+        assert backend_post.call_count == 1
+    elif backend_state == "legacy":
+        assert response.status_code == 503 and not started
+        assert response.json()["detail"] == "backend_drain_version_unsupported"
+        assert backend_post.call_args.args == ("http://backend/stop",)
+        assert backend_post.call_args.kwargs["json"]["run_id"] == run_id
+    else:
+        assert response.status_code == 409 and not started
+        assert response.json()["detail"] == "lecture_run_aborted"
+        assert api.rdb.get(f"persons:12:{run_id}") is None
 
 
 def test_embedding_does_not_block_event_loop(client, monkeypatch):
@@ -333,6 +441,234 @@ def _consume_message(monkeypatch, body, content_type, headers, persons, feedback
         assert rt.feedback.find(["crop-7"]) == []
     result, = results
     return events, result
+
+
+@pytest.mark.parametrize("decision", ["committed", "rejected"])
+@pytest.mark.parametrize("count,stop_with_inference,buffered,fails_publish,reconnect", [
+    (4, False, False, False, False),
+    (32, False, False, True, False),
+    (1, True, False, False, False),
+    (1, False, True, False, False),
+    (1, True, False, False, True),
+])
+def test_drain_proves_input_ack_and_backend_commit(
+    monkeypatch, client, count, stop_with_inference, buffered, fails_publish, reconnect, decision,
+):
+    run_id = "bf2bbb99-22b0-49e4-9bda-16b1d4252dc1"
+    rt = api.LectureRuntime(12, "in", "i", "out", "o", .5, run_id, drain_version=1)
+    rt.registration_done.set()
+    api._lectures[12] = rt
+    ready = deque(range(1, count + 1)) if not buffered else deque()
+    broker_buffered = deque([count]) if buffered else deque()
+    unacked = {}
+    received = []
+    acked = []
+    publications = []
+    outcomes = {}
+    events = []
+    last_inference = threading.Event()
+    model_released = threading.Event()
+    delivery_allowed = threading.Event()
+    commit_poll = threading.Event()
+    committed = threading.Event()
+    finalizing = threading.Event()
+    finalize_allowed = threading.Event()
+    consume_ready = threading.Event()
+    reconnected = threading.Event()
+    interrupt = threading.Event()
+    generation = 0
+    broker_delete = Mock(side_effect=AssertionError("queue deletion during recognizing drain"))
+    observed_at = 1794567467.52
+
+    def recognize_once(body, *args, **kwargs):
+        number = int(body)
+        if number == count:
+            assert not last_inference.is_set(), "the unresolved match must be replayed"
+            last_inference.set()
+            assert model_released.wait(5)
+            return [{"person_id": "123", "matched": True, "score": .9}]
+        if number == 1:
+            return []
+        if number == 2:
+            return [{"matched": False, "score": .25}]
+        if number == 3:
+            return [{"matched": False, "outcome": "ambiguous_match", "score": .62}]
+        if number == 4:
+            raise RuntimeError("model error")
+        return []
+
+    def observation(_, request_id):
+        assert request_id == f"crop-{count}"
+        commit_poll.set()
+        if not committed.is_set():
+            return "pending", None
+        return decision, "student_missing" if decision == "rejected" else None
+
+    def complete(runtime):
+        assert runtime is rt
+        assert sorted(acked) == list(range(1, count + 1))
+        assert not unacked and not broker_buffered and not ready
+        finalizing.set()
+        return finalize_allowed.is_set()
+
+    def record_event(name, _id, **fields):
+        events.append(name)
+        if name == "recognition_result":
+            assert fields["run_id"] == run_id
+            outcomes[fields["request_id"]] = fields["outcome"]
+
+    monkeypatch.setattr(api, "load_dataset", lambda *args: {"123": [np.array([1., 0.])]})
+    monkeypatch.setattr(api, "delete_dataset", lambda *args: True)
+    monkeypatch.setattr(api, "recognize_bytes", recognize_once)
+    monkeypatch.setattr(api, "backend_observation_outcome", observation)
+    monkeypatch.setattr(api, "complete_backend_drain", complete)
+    monkeypatch.setattr(api, "event", record_event)
+    monkeypatch.setattr(api, "notify_backend_stop", Mock(side_effect=AssertionError("legacy stop")))
+
+    class Connection(BrokerTransportStub):
+        def __init__(self, _address, output=False):
+            nonlocal generation
+            self.output = output
+            self.owner = threading.get_ident()
+            self.callbacks = queue.Queue()
+            self.is_closed = False
+            self.consumer = None
+            if not output:
+                generation += 1
+            self.generation = generation
+
+        def channel(self):
+            return self
+
+        def add_on_cancel_callback(self, callback):
+            pass
+
+        def basic_qos(self, prefetch_count):
+            assert prefetch_count == api.INFERENCE_WORKERS
+
+        def confirm_delivery(self):
+            pass
+
+        def basic_consume(self, queue, on_message_callback, exclusive):
+            assert exclusive and queue == "i" and self.consumer is None
+            self.consumer = on_message_callback
+            consume_ready.set()
+            if self.generation > 1:
+                reconnected.set()
+            return "owner"
+
+        def basic_cancel(self, tag):
+            assert self.owner == threading.get_ident() and tag == "owner"
+            assert not unacked
+            ready.extend(broker_buffered)
+            broker_buffered.clear()
+            self.consumer = None
+
+        def queue_declare(self, queue, passive=False, **kwargs):
+            assert self.owner == threading.get_ident()
+            if not self.output:
+                assert passive and queue == "i"
+                return SimpleNamespace(method=SimpleNamespace(
+                    message_count=len(ready), consumer_count=int(self.consumer is not None)))
+
+        queue_delete = broker_delete
+
+        def process_data_events(self, time_limit=0):
+            assert self.owner == threading.get_ident()
+            if reconnect and not self.output and self.generation == 1 and interrupt.is_set():
+                ready.extend(unacked)
+                unacked.clear()
+                raise api.pika.exceptions.StreamLostError("input connection lost")
+            if (self.consumer and delivery_allowed.is_set() and ready
+                    and len(unacked) < api.INFERENCE_WORKERS):
+                number = ready.popleft()
+                unacked[number] = True
+                received.append(number)
+                self.consumer(self, SimpleNamespace(delivery_tag=number, redelivered=self.generation > 1), SimpleNamespace(
+                    content_type="image/jpeg", headers={"request_id": f"crop-{number}", "ts": observed_at},
+                ), str(number).encode())
+            try:
+                self.callbacks.get(timeout=min(.005, time_limit))()
+            except queue.Empty:
+                pass
+
+        def add_callback_threadsafe(self, callback):
+            self.callbacks.put(callback)
+
+        def basic_ack(self, delivery_tag):
+            assert self.owner == threading.get_ident()
+            if delivery_tag == count:
+                assert committed.is_set()
+            del unacked[delivery_tag]
+            acked.append(delivery_tag)
+
+        def basic_publish(self, **kwargs):
+            assert self.owner == threading.get_ident() and self.output
+            assert kwargs["properties"].message_id == f"crop-{count}"
+            publications.append(json.loads(kwargs["body"]))
+            if fails_publish and len(publications) == 1:
+                raise api.pika.exceptions.StreamLostError("result confirm connection lost")
+
+    monkeypatch.setattr(api, "_make_blocking_conn", Connection)
+    def request_drain():
+        return client.post("/api/lecture/drain", json={"lecture_id": 12, "run_id": run_id})
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(api.run_lecture_consumer, rt)
+        try:
+            assert consume_ready.wait(5)
+            if stop_with_inference:
+                delivery_allowed.set()
+                assert last_inference.wait(5)
+                assert not ready and unacked
+            elif not buffered:
+                assert len(ready) == count and not received
+            assert request_drain().status_code == 202
+            delivery_allowed.set()
+            assert last_inference.wait(5)
+            assert not finalizing.is_set() and count not in acked
+            model_released.set()
+            assert commit_poll.wait(5)
+            assert request_drain().status_code == 202
+            assert not finalizing.is_set() and count not in acked
+            if reconnect:
+                interrupt.set()
+                assert reconnected.wait(5)
+            committed.set()
+            assert finalizing.wait(5)
+            assert request_drain().status_code == 202
+        finally:
+            model_released.set()
+            delivery_allowed.set()
+            committed.set()
+            finalize_allowed.set()
+            if not finalizing.wait(5):
+                rt.request_stop()
+        running.result(timeout=5)
+
+    assert request_drain().status_code == 200
+    assert sorted(received) == list(range(1, count + 1)) + ([count] if reconnect else [])
+    assert sorted(acked) == list(range(1, count + 1))
+    assert len(outcomes) == count and outcomes[f"crop-{count}"] == "match"
+    if count > 4:
+        assert [outcomes[f"crop-{number}"] for number in range(1, 5)] == [
+            "no_face", "no_match", "ambiguous_match", "error",
+        ]
+    assert len(publications) == 1 + fails_publish + reconnect
+    assert all(result == {
+        "lecture_id": 12, "person_id": "123", "request_id": f"crop-{count}",
+        "run_id": run_id, "observed_at": api.observation_time(observed_at),
+    } for result in publications)
+    terminal = "recognition_observation_confirmed" if decision == "committed" else "recognition_observation_rejected"
+    if decision == "rejected":
+        assert "recognition_observation_confirmed" not in events
+    assert events.index(terminal) < max(
+        index for index, event in enumerate(events) if event == "recognition_input_acked")
+    assert events.index("recognition_input_drained") < events.index("recognition_drain_completed")
+    assert api.load_pending_match(api.rdb, run_id, f"crop-{count}") is None
+    if reconnect:
+        assert events.count("recognition_match_replayed") == 1
+    broker_delete.assert_not_called()
 
 
 @pytest.mark.parametrize("matched", [False, True])
@@ -1066,3 +1402,147 @@ def test_queue_deleted_after_reconnect_is_seen_while_old_output_is_pending(monke
     assert names.count("recognition_input_queue_missing") == 1
     assert names.count("backend_stopped") == 1
     assert "confirmed" not in names and "ack" not in names
+
+
+def test_observation_response_requires_the_exact_key_and_negotiated_outcome(monkeypatch):
+    rt = SimpleNamespace(lecture_id=42, run_id="run", outcome_version=1)
+    monkeypatch.setattr(api, "backend_cfg", lambda: ("http://backend", "/start", "/stop"))
+    reply = Mock(status_code=200)
+    get = Mock(return_value=reply)
+    monkeypatch.setattr(api.requests, "get", get)
+    key = dict(outcome_version=1, lecture_id=42, run_id="run", request_id="request")
+    reply.json.return_value = dict(**key, outcome="rejected", reason="student_missing")
+    assert api.backend_observation_outcome(rt, "request") == ("rejected", "student_missing")
+    assert get.call_args.args[0].endswith("/runs/run/outcomes/request")
+    for patch in ({"lecture_id": 41}, {"run_id": "other"}, {"request_id": "other"},
+                  {"outcome_version": 2}, {"reason": "timeout"}, {"reason": None}, {"outcome": "unknown"}):
+        reply.json.return_value = {**key, "outcome": "rejected", "reason": "student_missing", **patch}
+        with pytest.raises(ValueError):
+            api.backend_observation_outcome(rt, "request")
+    reply.status_code = 404
+    assert api.backend_observation_outcome(rt, "request") == ("pending", None)
+    reply.status_code = 503
+    reply.raise_for_status.side_effect = api.requests.HTTPError("unavailable")
+    with pytest.raises(api.requests.HTTPError):
+        api.backend_observation_outcome(rt, "request")
+    reply.raise_for_status.side_effect = None
+    reply.status_code = 200
+    rt.outcome_version = 0
+    assert api.backend_observation_outcome(rt, "request") == ("committed", None)
+    assert get.call_args.args[0].endswith("/runs/run/observations/request")
+
+
+def gallery_case(monkeypatch, run_id="bf2bbb99-22b0-49e4-9bda-16b1d4252dc1"):
+    state = {"value": "unregistered"}
+    monkeypatch.setattr(api, "resolve_out_amqp_url_from_env", lambda: "amqp://out")
+    monkeypatch.setattr(api, "resolve_out_queue_for_lecture", lambda _: "results.12")
+    monkeypatch.setattr(api, "_test_rabbit_connect", lambda *_: None)
+    monkeypatch.setattr(api, "backend_cfg", lambda: ("http://backend", "/start", "/stop"))
+    monkeypatch.setattr(api, "gallery_state", lambda *_: state["value"])
+    monkeypatch.setattr(api, "fetch_backend_persons", Mock(return_value={"one": [np.array([.5, 0.])]}))
+    payload = api.LectureStartIn(lecture_id=12, in_amqp_url="amqp://in", in_queue="crops",
+                                run_id=run_id, drain_version=1)
+    return state, payload, dataset_store.key_persons(12, run_id), run_id
+
+
+@pytest.mark.parametrize("failure", ["registration", "lost_response", "thread", "late_success"])
+def test_failed_start_cleanup_and_retired_gallery_cannot_be_recreated(client, monkeypatch, failure):
+    state, payload, key, rid = gallery_case(monkeypatch)
+    started = []
+
+    def register(rt):
+        assert api.rdb.get(key) and api.rdb.expiry[key] > 0
+        if failure == "registration":
+            raise api.requests.HTTPError("registration refused")
+        state["value"] = "running"
+        if failure == "lost_response":
+            raise api.requests.Timeout()
+        if failure == "late_success":
+            state["value"] = "interrupted"
+        return False
+
+    def start(thread):
+        started.append(thread)
+        raise RuntimeError("thread unavailable")
+
+    monkeypatch.setattr(api, "register_drain_run", register)
+    with monkeypatch.context() as changes:
+        changes.setattr(api.threading.Thread, "start", start)
+        with pytest.raises(api.HTTPException):
+            api.lecture_start(payload)
+    assert bool(started) == (failure == "thread")
+    assert not api._lectures[12].running
+    if failure in ("lost_response", "thread"):
+        assert api.rdb.exists(key) and key not in api.rdb.expiry
+        assert api.reconcile_gallery(12, rid) is False
+        assert api.rdb.exists(key)
+    elif failure == "registration":
+        assert key in api.rdb.expiry
+    else:
+        assert not api.rdb.exists(key)
+    state["value"] = "interrupted"
+    api._lectures.clear()
+    api.sweep_galleries()
+    assert not api.rdb.exists(key)
+    assert api.reconcile_gallery(12, rid)
+    with pytest.raises(api.HTTPException) as stale:
+        api.lecture_start(payload)
+    assert stale.value.status_code == 409
+    assert not api.rdb.exists(key)
+    assert api.fetch_backend_persons.call_count == 1
+
+
+def test_sweep_retries_exact_gallery_without_deleting_live_snapshot_or_pending_match(client, monkeypatch):
+    state, _, key, rid = gallery_case(monkeypatch)
+    live = "bf2bbb99-22b0-49e4-9bda-16b1d4252dc2"
+    for run in (rid, live):
+        dataset_store.save_dataset(api.rdb, 12, {}, run, preparing=True)
+    api.save_pending_match(api.rdb, live, "req", {"ok": True})
+    monkeypatch.setattr(api, "gallery_state", lambda _, run: "running" if run == live else state["value"])
+    state["value"] = "interrupted"
+    with monkeypatch.context() as changes:
+        changes.setattr(api.rdb, "delete", Mock(side_effect=api.RedisError("offline")))
+        api.sweep_galleries()
+        assert api.rdb.exists(key)
+    api.sweep_galleries()
+    assert not api.rdb.exists(key)
+    assert api.load_dataset(api.rdb, 12, live) == {} and not api.rdb.expiry
+    assert api.load_pending_match(api.rdb, live, "req") == {"ok": True}
+    assert client.post("/api/lecture/cleanup", json={"lecture_id": 12, "run_id": live}).status_code == 503
+    assert api.load_dataset(api.rdb, 12, live) == {}
+
+
+def test_parallel_start_uses_one_snapshot_and_missing_active_gallery_is_not_rebuilt(client, monkeypatch):
+    state, payload, key, rid = gallery_case(monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+
+    def register(rt):
+        entered.set()
+        assert release.wait(5)
+        state["value"] = "running"
+        return False
+
+    calls = []
+    monkeypatch.setattr(api, "register_drain_run", register)
+    monkeypatch.setattr(api, "run_lecture_consumer", lambda rt: calls.append(rt.run_id))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(api.lecture_start, payload)
+        assert entered.wait(5)
+        second = pool.submit(api.lecture_start, payload)
+        try:
+            # Recovery otherwise inserts a legacy drain_version=0 row for
+            # an unconfirmed run and the actual rollback gets HTTP 404.
+            assert not any(row["running"] for row in api.lecture_status()["lectures"])
+        finally:
+            release.set()
+        assert first.result(timeout=5)["status"] == "started"
+        assert second.result(timeout=5)["status"] == "already_running"
+    api._lectures[12].thread.join(timeout=3)
+    assert api.lecture_status()["lectures"][0]["running"]
+    assert calls == [rid] and api.fetch_backend_persons.call_count == 1
+    api._lectures.clear()
+    api.rdb.delete(key)
+    with pytest.raises(api.HTTPException) as error:
+        api.lecture_start(payload)
+    assert error.value.detail == "run_gallery_missing"
+    assert api.fetch_backend_persons.call_count == 1

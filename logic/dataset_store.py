@@ -10,6 +10,8 @@ import redis
 
 # Магический префикс для бинарного формата (npz), позволяет отличить от старого JSON
 _BIN_MAGIC = b"NPZ1:"
+# A crash before registration must not leave an unowned gallery forever.
+PREPARATION_TTL_SECONDS = 24 * 60 * 60
 
 
 def make_redis() -> redis.Redis:
@@ -22,11 +24,15 @@ def make_redis() -> redis.Redis:
     return redis.Redis.from_url(url, decode_responses=False)
 
 
-def key_persons(lecture_id: int | str) -> str:
-    return f"persons:{int(lecture_id)}"
+def key_persons(lecture_id: int | str, run_id: str | None = None) -> str:
+    key = f"persons:{int(lecture_id)}"
+    return f"{key}:{run_id}" if run_id else key
 
 
-def save_dataset(r: redis.Redis, lecture_id: int, persons: Dict[str, List[np.ndarray]]) -> None:
+def save_dataset(
+    r: redis.Redis, lecture_id: int, persons: Dict[str, List[np.ndarray]], run_id: str | None = None,
+    *, preparing: bool = False,
+) -> None:
     arrays: Dict[str, np.ndarray] = {}
     for pid, embs in persons.items():
         for i, emb in enumerate(embs):
@@ -35,11 +41,25 @@ def save_dataset(r: redis.Redis, lecture_id: int, persons: Dict[str, List[np.nda
 
     buf = io.BytesIO()
     np.savez_compressed(buf, **arrays)
-    r.set(key_persons(lecture_id), _BIN_MAGIC + buf.getvalue())
+    if run_id is None:
+        r.set(key_persons(lecture_id), _BIN_MAGIC + buf.getvalue())
+    else:
+        # A resumed run uses the gallery it started with.
+        r.set(key_persons(lecture_id, run_id), _BIN_MAGIC + buf.getvalue(), nx=True,
+              ex=PREPARATION_TTL_SECONDS if preparing else None)
 
 
-def load_dataset(r: redis.Redis, lecture_id: int) -> Optional[Dict[str, List[np.ndarray]]]:
-    data = r.get(key_persons(lecture_id))
+def activate_dataset(r: redis.Redis, lecture_id: int, run_id: str) -> None:
+    key = key_persons(lecture_id, run_id)
+    # PERSIST never recreates a concurrently removed snapshot.
+    if not r.persist(key) and not r.exists(key):
+        raise ValueError("run_gallery_missing")
+
+
+def load_dataset(
+    r: redis.Redis, lecture_id: int, run_id: str | None = None,
+) -> Optional[Dict[str, List[np.ndarray]]]:
+    data = r.get(key_persons(lecture_id, run_id))
     if not data:
         return None
 
@@ -76,5 +96,18 @@ def load_dataset(r: redis.Redis, lecture_id: int) -> Optional[Dict[str, List[np.
     return persons
 
 
-def delete_dataset(r: redis.Redis, lecture_id: int) -> bool:
-    return bool(r.delete(key_persons(lecture_id)))
+def delete_dataset(r: redis.Redis, lecture_id: int, run_id: str | None = None) -> bool:
+    return bool(r.delete(key_persons(lecture_id, run_id)))
+
+
+def load_pending_match(r: redis.Redis, run_id: str, request_id: str) -> dict | None:
+    data = r.hget(f"pending-matches:{run_id}", request_id)
+    return json.loads(data) if data is not None else None
+
+
+def save_pending_match(r: redis.Redis, run_id: str, request_id: str, result: dict) -> None:
+    r.hset(f"pending-matches:{run_id}", request_id, json.dumps(result, ensure_ascii=False))
+
+
+def clear_pending_match(r: redis.Redis, run_id: str, request_id: str) -> None:
+    r.hdel(f"pending-matches:{run_id}", request_id)
